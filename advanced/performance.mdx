@@ -1,0 +1,246 @@
+---
+title: "Performance"
+description: "Performance tuning and optimization"
+---
+
+Glaze is built around compile-time evaluation, perfect hash maps, and SIMD-accelerated string handling. The default configuration already delivers peak throughput — most tuning involves deciding which trade-offs you want to make.
+
+---
+
+## JSON benchmark
+
+| Library | Roundtrip (s) | Write (MB/s) | Read (MB/s) |
+|---------|--------------|--------------|-------------|
+| **Glaze** | **1.01** | **1396** | **1200** |
+| simdjson (on demand) | N/A | N/A | 1163 |
+| yyjson | 1.22 | 1023 | 1106 |
+| reflect-cpp | 3.15 | 488 | 365 |
+| daw_json_link | 3.29 | 334 | 479 |
+| RapidJSON | 3.76 | 289 | 416 |
+| Boost.JSON | 5.38 | 198 | 308 |
+| nlohmann | 15.44 | 86 | 81 |
+
+[Test code](https://github.com/stephenberry/json_performance) | Benchmarks run with `-O3 -march=native`.
+
+Glaze maintains high throughput regardless of key order. Libraries like simdjson that rely on expected ordering degrade sharply on out-of-order input:
+
+| Library | Out-of-order read (MB/s) |
+|---------|--------------------------|
+| **Glaze** | **1219** |
+| simdjson (on demand) | 89 |
+
+## Binary (BEVE) performance
+
+| Metric | Roundtrip (s) | Write (MB/s) | Read (MB/s) |
+|--------|--------------|--------------|-------------|
+| Raw | **0.42** | **3235** | **2468** |
+| Equivalent JSON data | **0.42** | **3547** | **2706** |
+
+BEVE data (611 bytes) packs the same payload more efficiently than JSON (670 bytes), so transferring equivalent information is even faster.
+
+---
+
+## Compile-time hash maps
+
+Glaze generates a compile-time perfect hash map for each struct. Key lookup is O(1) and order-independent — there is no performance penalty for out-of-order JSON keys.
+
+<Tip>
+Structs with fewer fields tend to use simpler hash functions, so reducing the member count of hot structs can improve throughput.
+</Tip>
+
+---
+
+## SIMD optimizations
+
+Glaze auto-detects the target architecture and enables the appropriate SIMD path:
+
+| Flag | When | Architecture |
+|------|------|-------------|
+| `GLZ_USE_SSE2` | `__x86_64__` or `_M_X64` | x86-64 (always has SSE2) |
+| `GLZ_USE_AVX2` | `__AVX2__` present | x86-64 with AVX2 |
+| `GLZ_USE_NEON` | `__aarch64__` / ARM NEON | ARM64 |
+
+When AVX2 is available, Glaze processes 32-byte chunks with AVX2 then handles 16-byte remainders with SSE2. The macros are set by the compiler based on the actual target, so cross-compilation is handled correctly.
+
+Most optimizations use SIMD Within A Register (SWAR) — fully portable, no intrinsics required. SIMD intrinsics are used only for specific hot paths such as JSON string escape scanning, so disabling them has a modest impact.
+
+To disable all SIMD intrinsics:
+
+```cmake
+set(glaze_DISABLE_SIMD_WHEN_SUPPORTED ON)
+```
+
+Or define `GLZ_DISABLE_SIMD` before including Glaze headers.
+
+---
+
+## Compiler flags
+
+```bash
+# Enable optimizations
+-O2   or   -O3
+
+# Use native architecture features (only when running on the build host)
+-march=native
+```
+
+---
+
+## Reducing compilation time
+
+Glaze uses forced inlining (`GLZ_ALWAYS_INLINE`) for maximum runtime throughput. To reduce compile times at the cost of some runtime performance, disable it:
+
+```cmake
+set(glaze_DISABLE_ALWAYS_INLINE ON)
+```
+
+Or define `GLZ_DISABLE_ALWAYS_INLINE` before including headers. Forced inlining is automatically disabled in debug builds (when `NDEBUG` is not defined).
+
+---
+
+## Reducing binary size
+
+### `glz::opts_size`
+
+For embedded systems, WebAssembly, or mobile targets where binary size matters:
+
+```cpp
+auto ec  = glz::read<glz::opts_size{}>(value, buffer);
+auto out = glz::write<glz::opts_size{}>(obj);
+```
+
+The `size` optimization level:
+
+| Feature | Default (`normal`) | `opts_size` |
+|---------|-------------------|-------------|
+| Integer serialization | 40 KB lookup tables | `std::to_chars` (400 B tables) |
+| Float serialization | Dragonbox (~238 KB tables) | `std::to_chars` (no tables) |
+| Key lookup | Compile-time hash maps | Linear search |
+| Approx. savings | — | ~280 KB or more |
+
+### Linear search option
+
+For fine-grained control without changing the full optimization level:
+
+```cpp
+struct small_opts : glz::opts {
+   bool linear_search = true;
+};
+auto ec = glz::read<small_opts{}>(value, buffer);
+```
+
+Linear search is competitive with other JSON libraries for structs with few fields (fewer than 10), and can save 40–50% of binary size versus the default hash table approach.
+
+---
+
+## Compile-time options that affect performance
+
+The default `glz::opts` settings are already tuned for performance. Avoid changing these unless you have a specific reason:
+
+| Option | Default | Why it matters |
+|--------|---------|----------------|
+| `null_terminated` | `true` | Fewer end-of-buffer checks, fewer branches |
+| `error_on_unknown_keys` | `true` | Allows more efficient hashing (unknown keys are always rejected) |
+| `error_on_missing_keys` | `false` | Tracking missing keys requires a bitmap lookup per field |
+
+### Minified input fast path
+
+If you know your input is already minified (no whitespace), tell Glaze at compile time to skip whitespace handling:
+
+```cpp
+auto ec = glz::read<glz::opts{.minified = true}>(obj, buffer);
+```
+
+---
+
+## Reducing allocations
+
+Reuse buffers and objects across calls to avoid repeated allocation:
+
+```cpp
+// Preferred for repeated calls
+std::string buffer;
+MyStruct obj;
+for (auto& item : items) {
+   glz::write_json(item, buffer);   // reuses the buffer's allocation
+   glz::read_json(obj, buffer);
+}
+```
+
+### Reusing context
+
+A `glz::context` carries a scratch buffer used for operations like unescaping object keys and decoding `quoted` fields. Reusing it avoids repeated heap allocations in hot loops:
+
+```cpp
+glz::context ctx{};
+for (auto& item : items) {
+   auto ec = glz::read<glz::opts{}>(item, buffers[i], ctx);
+   if (ec) { /* handle error */ }
+}
+```
+
+<Tip>
+The context stores error state. Check for errors after each call — the state is overwritten by the next call.
+</Tip>
+
+---
+
+## Streaming large files
+
+For files too large to fit in memory, use Glaze's stream buffers:
+
+```cpp
+#include "glaze/core/ostream_buffer.hpp"
+#include "glaze/core/istream_buffer.hpp"
+
+// Write with bounded memory
+std::ofstream file("output.json");
+glz::basic_ostream_buffer<std::ofstream> buf(file);
+glz::write_json(large_obj, buf);
+
+// Read with bounded memory
+std::ifstream in("input.json");
+glz::basic_istream_buffer<std::ifstream> ibuf(in);
+glz::read_json(obj, ibuf);
+```
+
+The default internal buffer is 64 KB. Use the `Capacity` template parameter to adjust it:
+
+```cpp
+glz::basic_istream_buffer<std::ifstream, 4096> small_buf(in);
+```
+
+For NDJSON or multiple consecutive JSON values, `glz::json_stream_reader` processes one object at a time:
+
+```cpp
+#include "glaze/json/json_stream.hpp"
+
+std::ifstream file("events.ndjson");
+for (auto&& event : glz::json_stream_reader<Event>(file)) {
+   process(event);
+}
+```
+
+---
+
+## `std::string_view` fields
+
+Reading into `std::string_view` avoids heap allocation entirely — the view points directly into the input buffer:
+
+```cpp
+struct lightweight {
+   std::string_view name;   // zero-copy
+   int id{};
+};
+```
+
+The input buffer must outlive all `std::string_view` fields that reference it. Glaze does not unescape escape sequences when reading into `std::string_view`; if you need unescaping, use `std::string`.
+
+---
+
+## Data structure tips
+
+- Match your C++ struct layout to the JSON structure to minimize transformation overhead.
+- Use `std::array` for fixed-size sequences (stack allocation, no overhead).
+- Prefer `std::unordered_map` over `std::map` for object maps when insertion order is not needed.
+- Use typed structs rather than `glz::generic` whenever you know the schema at compile time.

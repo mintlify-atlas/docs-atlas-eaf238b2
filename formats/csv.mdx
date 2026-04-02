@@ -1,0 +1,158 @@
+---
+title: "CSV"
+description: "CSV serialization"
+---
+
+```cpp
+#include "glaze/csv.hpp"
+```
+
+Glaze supports CSV reading and writing for structs and standard map types. Struct fields map directly to CSV columns. By default, output is row-wise; column-wise layout is also supported.
+
+<Note>
+For containers to have their CSV data aligned, they must be the same length.
+</Note>
+
+## Basic read/write
+
+```cpp
+glz::read_csv(obj, buffer);              // row-wise
+glz::read_csv<glz::colwise>(obj, buffer); // column-wise
+
+glz::write_csv(obj, buffer);              // row-wise
+glz::write_csv<glz::colwise>(obj, buffer); // column-wise
+```
+
+## Column-wise example
+
+Struct fields become column headers. Nested arrays expand into indexed columns (e.g., `v3s[0]`, `v3s[1]`, `v3s[2]`).
+
+```cpp
+struct my_struct {
+    std::vector<int> num1{};
+    std::deque<float> num2{};
+    std::vector<bool> maybe{};
+    std::vector<std::array<int, 3>> v3s{};
+};
+
+std::string input_col =
+    R"(num1,num2,maybe,v3s[0],v3s[1],v3s[2]
+11,22,1,1,1,1
+33,44,1,2,2,2
+55,66,0,3,3,3
+77,88,0,4,4,4)";
+
+my_struct obj{};
+glz::read_csv<glz::colwise>(obj, input_col);
+
+// obj.num1[0] == 11, obj.num2[2] == 66.0f
+// obj.maybe[3] == false
+// obj.v3s[0] == std::array{1, 1, 1}
+
+// Write back to column-wise CSV
+std::string out{};
+glz::write<glz::opts_csv{.layout = glz::colwise}>(obj, out);
+// out matches input_col (with trailing newline)
+```
+
+## Headerless CSV
+
+Read and write vectors of structs without column headers:
+
+```cpp
+struct data_point { int id; float value; std::string name; };
+
+std::vector<data_point> vec = {
+    {1, 10.5f, "Point A"},
+    {2, 20.3f, "Point B"}
+};
+
+std::string out;
+glz::write<glz::opts_csv{.use_headers = false}>(vec, out);
+// 1,10.5,Point A
+// 2,20.3,Point B
+
+std::vector<data_point> back;
+glz::read<glz::opts_csv{.use_headers = false}>(back, out);
+```
+
+<Tip>
+When `use_headers = false`, fields are written and read in declaration order.
+</Tip>
+
+To read a CSV that has a header row but parse it without using headers:
+
+```cpp
+glz::read<glz::opts_csv{
+    .use_headers = false,
+    .skip_header_row = true
+}>(back, headered_csv_string);
+```
+
+## 2D arrays (matrix-style CSV)
+
+Read and write `std::vector<std::vector<T>>` directly as matrix CSV:
+
+```cpp
+// Row-wise (default)
+std::string csv = "1,2,3\n4,5,6\n";
+std::vector<std::vector<int>> m;
+glz::read<glz::opts_csv{.use_headers = false}>(m, csv);
+// m == {{1,2,3},{4,5,6}}
+
+std::string out;
+glz::write<glz::opts_csv{.use_headers = false}>(m, out);
+```
+
+Column-wise (transposed on I/O):
+
+```cpp
+std::vector<std::vector<int>> cols = {{1,4},{2,5},{3,6}};  // 3 columns
+std::string out;
+glz::write<glz::opts_csv{.layout = glz::colwise, .use_headers = false}>(cols, out);
+// out: 1,2,3\n4,5,6\n  (row-major wire format)
+
+std::vector<std::vector<int>> back;
+glz::read<glz::opts_csv{.layout = glz::colwise, .use_headers = false}>(back, out);
+// back == cols
+```
+
+## Quoting and special values
+
+- Strings and chars are quoted when they contain commas, quotes, or newlines; embedded quotes are escaped by doubling (`""`).
+- Quoted fields preserve commas, quotes, and newlines (both `\n` and `\r\n` line endings).
+- Empty fields parse as default values (`0` for numbers, `""` for strings, `false` for booleans).
+- Booleans accept `true`/`false` (case-insensitive) and `0`/`1`.
+
+```cpp
+std::vector<std::string> row = {"Normal", "Has,comma", "Has \"quotes\"", "Multi\nline"};
+std::vector<std::vector<std::string>> m = {row};
+std::string out;
+glz::write<glz::opts_csv{.use_headers = false}>(m, out);
+
+std::vector<std::vector<std::string>> back;
+glz::read<glz::opts_csv{.use_headers = false}>(back, out);
+```
+
+## File I/O
+
+```cpp
+my_struct obj{};
+glz::write_file_csv<glz::colwise>(obj, "data.csv", std::string{});
+```
+
+## Options reference
+
+Use `glz::opts_csv` to access CSV-specific options:
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `layout` | `glz::rowwise` | `glz::rowwise` or `glz::colwise` |
+| `use_headers` | `true` | Emit/expect column header row |
+| `skip_header_row` | `false` | Skip the first row when reading |
+| `validate_rectangular` | `false` | Enforce equal column counts across rows |
+
+```cpp
+glz::write<glz::opts_csv{.layout = glz::colwise, .use_headers = false}>(obj, out);
+glz::read<glz::opts_csv{.use_headers = false, .skip_header_row = true}>(obj, in);
+```

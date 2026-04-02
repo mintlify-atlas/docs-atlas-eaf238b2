@@ -1,0 +1,244 @@
+---
+title: "Error Handling"
+description: "Glaze returns errors as values — no exceptions required. Learn how to read error codes, format messages, and set custom errors."
+keywords: ["error handling", "error_ctx", "expected", "format_error", "error_code", "no exceptions"]
+---
+
+Glaze never throws exceptions. All read and write operations return error information as values using `glz::error_ctx`, which is compatible with `-fno-exceptions` builds.
+
+## The `glz::error_ctx` type
+
+Every Glaze read and write operation returns a `glz::error_ctx` value. Its key fields are:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `ec` | `glz::error_code` | The error code. `glz::error_code::none` means success. |
+| `count` | `size_t` | Bytes consumed (on success) or byte position of the error. |
+| `custom_error_message` | `std::string_view` | Optional message set by constraint or custom read lambdas. |
+
+Check for errors with a simple `if (ec)` — this follows `std::error_code` semantics where a non-zero value means failure:
+
+```cpp
+my_struct s{};
+std::string buffer = R"({"i":287,"d":3.14})";
+
+auto ec = glz::read_json(s, buffer);
+if (ec) {
+    // ec is truthy — an error occurred
+    std::cerr << glz::format_error(ec, buffer) << '\n';
+    return;
+}
+// Safe to use s
+```
+
+## `glz::expected<T, glz::error_ctx>`
+
+When using the value-returning overload, Glaze wraps the result in `glz::expected` — a type that behaves like `std::expected` (C++23):
+
+```cpp
+auto result = glz::read_json<my_struct>(buffer);
+if (result) {
+    my_struct& s = result.value();
+    // use s
+} else {
+    glz::error_ctx& ec = result.error();
+    std::cerr << glz::format_error(ec, buffer) << '\n';
+}
+```
+
+The write path also supports `glz::expected`:
+
+```cpp
+auto json = glz::write_json(obj);  // returns glz::expected<std::string, glz::error_ctx>
+std::string output = json.value_or("error");
+```
+
+## `glz::format_error` — human-readable messages
+
+`glz::format_error(ec, buffer)` produces a formatted error string showing the line, column, error name, the surrounding context, and a caret pointing to the problem:
+
+```cpp
+auto pe = glz::read_json(obj, buffer);
+if (pe) {
+    std::string msg = glz::format_error(pe, buffer);
+    std::cerr << msg << '\n';
+}
+```
+
+For the input:
+
+```json
+{"Hello":"World"x, "color": "red"}
+```
+
+The output is:
+
+```
+1:17: expected_comma
+   {"Hello":"World"x, "color": "red"}
+                   ^
+```
+
+The format is `line:column: error_name`, followed by the input context and a caret pointing to the error position.
+
+## `ec.count` — byte position
+
+`ec.count` is always populated, even on success. On success it contains the total number of bytes consumed. On failure it contains the byte offset where the error occurred.
+
+```cpp
+std::string buffer = R"({"x":1,"y":2})";
+my_struct obj{};
+
+auto ec = glz::read_json(obj, buffer);
+if (!ec) {
+    // Success
+    size_t bytes_consumed = ec.count;  // == 13
+}
+```
+
+This is useful for:
+- **Streaming**: determining where to resume reading the next value
+- **Partial parsing**: knowing where parsing stopped when `partial_read` is enabled
+- **Diagnostics**: pinpointing the error position on failure
+
+## No exceptions
+
+Glaze compiles and runs correctly with `-fno-exceptions` and `-fno-rtti`. All error paths use return values. If you want throwing helpers for cleaner syntax, see the optional [Glaze Exceptions](https://stephenberry.github.io/glaze/exceptions/) add-on.
+
+## Custom errors in `glz::custom` lambdas
+
+Read lambdas registered with `glz::custom` can receive a `glz::context&` as their final argument to set error codes and messages that integrate with Glaze's error formatting:
+
+```cpp
+struct age_custom_error_obj {
+    int age{};
+};
+
+template <>
+struct glz::meta<age_custom_error_obj> {
+    using T = age_custom_error_obj;
+    static constexpr auto read_x = [](T& s, int age, glz::context& ctx) {
+        if (age < 21) {
+            ctx.error = glz::error_code::constraint_violated;
+            ctx.custom_error_message = "age too young";
+        } else {
+            s.age = age;
+        }
+    };
+    static constexpr auto value = glz::object("age", glz::custom<read_x, &T::age>);
+};
+```
+
+Reading `{"age":18}` produces:
+
+```
+1:10: constraint_violated
+   {"age":18}
+             ^ age too young
+```
+
+The custom message appears after the caret on the same line.
+
+## `glz::read_constraint` — validation in metadata
+
+For per-field validation that runs during parsing, use `glz::read_constraint` in your `glz::meta`. The constraint lambda returns `bool`:
+
+```cpp
+struct constrained_object {
+    int age{};
+    std::string name{};
+};
+
+template <>
+struct glz::meta<constrained_object> {
+    using T = constrained_object;
+
+    static constexpr auto limit_age = [](const T&, int age) {
+        return (age >= 0 && age <= 120);
+    };
+
+    static constexpr auto limit_name = [](const T&, const std::string& name) {
+        return name.size() <= 8;
+    };
+
+    static constexpr auto value = glz::object(
+        "age",  glz::read_constraint<&T::age,  limit_age,  "Age out of range">,
+        "name", glz::read_constraint<&T::name, limit_name, "Name is too long">
+    );
+};
+```
+
+For invalid input like `{"age": -1, "name": "Victor"}`:
+
+```
+1:11: constraint_violated
+   {"age": -1, "name": "Victor"}
+             ^ Age out of range
+```
+
+The constraint lambda's first parameter is the parent object, so you can write cross-field constraints:
+
+```cpp
+static constexpr auto cross_field_check = [](const T& obj, const std::string& name) {
+    return !(obj.age < 18 && name == "admin");
+};
+```
+
+## Writing to fixed-size buffers
+
+When writing to a `std::array<char, N>` or other fixed-size buffer, `ec.ec` may be `glz::error_code::buffer_overflow` if the buffer is too small. `ec.count` tells you how many bytes were written before overflow:
+
+```cpp
+std::array<char, 1024> buffer;
+auto ec = glz::write_json(my_obj, buffer);
+if (ec) {
+    if (ec.ec == glz::error_code::buffer_overflow) {
+        std::cerr << "Buffer overflow after " << ec.count << " bytes\n";
+    }
+    return;
+}
+// Success: use buffer[0..ec.count)
+std::string_view json(buffer.data(), ec.count);
+```
+
+## Common error codes
+
+| Error code | Meaning |
+|------------|---------|
+| `none` | Success — no error. |
+| `expected_comma` | Comma missing between object members or array elements. |
+| `syntax_error` | Malformed JSON or binary data. |
+| `parse_error` | Data doesn't match the expected structure or type. |
+| `unexpected_end` | Buffer ended before parsing completed. |
+| `constraint_violated` | A `read_constraint` or custom error check failed. |
+| `invalid_length` | Length header exceeds allowed limit (buffer size or configured max). |
+| `invalid_nullable_read` | Attempted to read into a null raw pointer without `allocate_raw_pointers`. |
+| `array_element_not_found` | Array has fewer elements than required (with `error_on_missing_array_elements`). |
+| `unknown_key` | Unknown key encountered with `error_on_unknown_keys = true`. |
+| `missing_key` | Required key absent with `error_on_missing_keys = true`. |
+
+## Null-terminated buffers
+
+By default, Glaze assumes input buffers are null-terminated (`glz::opts{.null_terminated = true}`). Pass a `std::string` (non-const) to allow Glaze to append a temporary null byte if needed. For non-null-terminated spans or views:
+
+```cpp
+constexpr glz::opts opts{.null_terminated = false};
+auto ec = glz::read<opts>(value, buffer);  // slight performance cost
+```
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Compile-Time Options" icon="sliders" href="/options">
+    Configure validation, security limits, and buffer behavior with glz::opts.
+  </Card>
+  <Card title="Metadata and glz::meta" icon="tag" href="/metadata">
+    Define read constraints and custom read/write lambdas.
+  </Card>
+  <Card title="Reflection" icon="scan" href="/reflection">
+    How struct reflection works under the hood.
+  </Card>
+  <Card title="Type Support" icon="layers" href="/type-support">
+    Nullable types, variants, and how null JSON values are handled.
+  </Card>
+</CardGroup>

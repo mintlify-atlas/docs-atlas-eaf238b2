@@ -1,0 +1,271 @@
+---
+title: "Installation"
+description: "Add Glaze to your C++ project using CMake FetchContent, Conan, build2, a Linux package manager, or a manual header copy."
+---
+
+Glaze is **header-only** with no external dependencies for its core serialization formats (JSON, BEVE, CBOR, CSV, MessagePack, TOML, YAML). You link against it as an interface library — there is nothing to compile separately.
+
+## Requirements
+
+| Compiler | Minimum version |
+|----------|----------------|
+| Clang | 18+ |
+| GCC | 13+ |
+| MSVC | 2022 |
+| Apple Clang | Latest Xcode |
+
+- **C++23** required (`set(CMAKE_CXX_STANDARD 23)`)
+- 64-bit and 32-bit platforms supported
+- Windows, Linux, and macOS
+
+<Warning>
+  **MSVC users:** Glaze requires a C++ standard-conformant preprocessor. You must pass `/Zc:preprocessor` to the MSVC compiler or the build will fail. The complete CMake example below shows how to add this flag automatically.
+</Warning>
+
+## CMake FetchContent (recommended)
+
+FetchContent downloads Glaze at configure time — no separate install step needed.
+
+<Steps>
+  <Step title="Add FetchContent to your CMakeLists.txt">
+    Paste the following block into your `CMakeLists.txt`. Pin to a specific release tag in production builds instead of `main`.
+
+    ```cmake
+    include(FetchContent)
+
+    FetchContent_Declare(
+      glaze
+      GIT_REPOSITORY https://github.com/stephenberry/glaze.git
+      GIT_TAG main
+      GIT_SHALLOW TRUE
+    )
+
+    FetchContent_MakeAvailable(glaze)
+    ```
+
+    To pin to a specific release, replace `GIT_TAG main` with a version tag:
+
+    ```cmake
+    GIT_TAG v5.0.0  # replace with the desired release
+    ```
+  </Step>
+
+  <Step title="Link your target against glaze::glaze">
+    Add `glaze::glaze` as a private dependency of your executable or library:
+
+    ```cmake
+    target_link_libraries(${PROJECT_NAME} PRIVATE glaze::glaze)
+    ```
+  </Step>
+
+  <Step title="Set C++23 and add MSVC flags">
+    A complete, production-ready `CMakeLists.txt`:
+
+    ```cmake
+    cmake_minimum_required(VERSION 3.20)
+    project(MyProject LANGUAGES CXX)
+
+    set(CMAKE_CXX_STANDARD 23)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+    include(FetchContent)
+    FetchContent_Declare(
+      glaze
+      GIT_REPOSITORY https://github.com/stephenberry/glaze.git
+      GIT_TAG main
+      GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(glaze)
+
+    add_executable(myapp main.cpp)
+    target_link_libraries(myapp PRIVATE glaze::glaze)
+
+    # Required for MSVC — standard-conformant preprocessor
+    if(MSVC)
+        target_compile_options(myapp PRIVATE /Zc:preprocessor)
+    endif()
+    ```
+  </Step>
+
+  <Step title="Include a format header and build">
+    Include the header for the format you need and call `cmake --build`:
+
+    ```cpp
+    #include "glaze/json.hpp"  // or glaze/beve.hpp, glaze/toml.hpp, etc.
+    ```
+
+    ```bash
+    cmake -B build -DCMAKE_CXX_STANDARD=23
+    cmake --build build
+    ```
+  </Step>
+</Steps>
+
+## Other installation methods
+
+<CodeGroup>
+
+```ini Conan (conanfile.txt)
+[requires]
+glaze/[>=5.0.0]
+
+[generators]
+CMakeDeps
+CMakeToolchain
+```
+
+```text build2 (manifest)
+depends: libglaze ^5.0.0
+```
+
+```bash Arch Linux
+# Official Arch repository
+sudo pacman -S glaze
+
+# AUR development version
+yay -S glaze-git
+```
+
+```bash Manual (header copy)
+# Clone and copy the include directory into your project
+git clone https://github.com/stephenberry/glaze.git
+cp -r glaze/include/glaze /path/to/your/project/include/
+
+# Then compile with the include path:
+g++ -std=c++23 -I/path/to/your/project/include main.cpp -o myapp
+```
+
+</CodeGroup>
+
+### Conan — CMake integration
+
+After creating your `conanfile.txt`, install and build:
+
+```bash
+conan install . --build=missing
+cmake --preset conan-default
+cmake --build --preset conan-release
+```
+
+Add `glaze::glaze` to your `CMakeLists.txt`:
+
+```cmake
+find_package(glaze REQUIRED)
+target_link_libraries(${PROJECT_NAME} PRIVATE glaze::glaze)
+```
+
+### build2 — buildfile
+
+```text
+import libs = libglaze%lib{glaze}
+exe{myapp}: cxx{main} $libs
+```
+
+## CMake configuration options
+
+### Disable SIMD
+
+Glaze auto-detects SIMD support from compiler-predefined macros. You do not need to configure anything for SIMD to work — it is enabled automatically when targeting x86-64 (SSE2/AVX2) or AArch64 (NEON).
+
+| Macro enabled | Detected when | Architecture |
+|--------------|--------------|--------------|
+| `GLZ_USE_SSE2` | `__x86_64__` or `_M_X64` | x86-64 |
+| `GLZ_USE_AVX2` | `__AVX2__` (plus x86-64) | x86-64 with AVX2 |
+| `GLZ_USE_NEON` | `__aarch64__`, `_M_ARM64`, or `__ARM_NEON` | ARM64 / AArch64 |
+
+Cross-compilation works automatically because these macros reflect the **target** architecture, not the host.
+
+To disable all SIMD optimizations (for benchmarking or platform workarounds):
+
+```cmake
+set(glaze_DISABLE_SIMD_WHEN_SUPPORTED ON)
+FetchContent_MakeAvailable(glaze)
+```
+
+Or define the macro directly before including any Glaze header:
+
+```cpp
+#define GLZ_DISABLE_SIMD
+#include "glaze/json.hpp"
+```
+
+### Disable forced inlining
+
+By default, Glaze forces inlining of performance-critical paths using `__attribute__((always_inline))` on GCC/Clang and `[[msvc::forceinline]]` on MSVC. This maximizes runtime throughput at the cost of longer compilation times.
+
+To let the compiler decide:
+
+```cmake
+set(glaze_DISABLE_ALWAYS_INLINE ON)
+FetchContent_MakeAvailable(glaze)
+```
+
+<Tip>
+  `glaze_DISABLE_ALWAYS_INLINE` is most useful in development and debug builds where compilation speed matters more than runtime performance. It primarily reduces compile time, not binary size — for binary size reduction on embedded targets, use `glz::opts_size{}` options instead.
+</Tip>
+
+### Enable C++26 P2996 reflection
+
+Glaze supports the C++26 P2996 reflection proposal as an optional backend. Enable it with:
+
+```cmake
+set(glaze_ENABLE_REFLECTION26 ON)
+FetchContent_MakeAvailable(glaze)
+```
+
+Requires [GCC 16+](https://gcc.gnu.org/gcc-16/changes.html) with `-std=c++26 -freflection`, or [Bloomberg clang-p2996](https://github.com/bloomberg/clang-p2996) with `-std=c++26 -freflection -fexpansion-statements -stdlib=libc++`.
+
+See the [P2996 Reflection reference](/reference/p2996-reflection) for what this unlocks.
+
+## Optional networking dependencies
+
+The core serialization library has **no external dependencies**. Networking features (HTTP server/client, WebSocket, JSON-RPC over HTTP) require:
+
+- **ASIO** — either standalone ASIO or Boost.Asio
+- **OpenSSL** (optional) — for HTTPS and secure WebSocket (`wss://`)
+
+<Note>
+  HTTP and WebSocket support in Glaze is under active development. The API is usable and feedback is welcome, but it may change in future releases.
+</Note>
+
+## Verify your setup
+
+Create `main.cpp`:
+
+```cpp
+#include "glaze/json.hpp"
+#include <iostream>
+
+struct Config {
+    std::string host = "localhost";
+    int port = 8080;
+};
+
+int main() {
+    Config cfg{};
+    std::string json = glz::write_json(cfg).value_or("error");
+    std::cout << json << '\n';
+    // {"host":"localhost","port":8080}
+}
+```
+
+Build and run:
+
+```bash
+cmake -B build -DCMAKE_CXX_STANDARD=23
+cmake --build build
+./build/myapp
+```
+
+You should see `{"host":"localhost","port":8080}` printed to stdout.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Quick Start" icon="rocket" href="/quickstart">
+    Write and read your first JSON struct with full error handling.
+  </Card>
+  <Card title="Compile-time reflection" icon="wand-magic-sparkles" href="/reflection">
+    Learn how Glaze reflects your structs and how to customize it.
+  </Card>
+</CardGroup>

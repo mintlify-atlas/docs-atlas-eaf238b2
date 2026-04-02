@@ -1,0 +1,175 @@
+---
+title: "MessagePack"
+description: "MessagePack binary serialization"
+---
+
+```cpp
+#include "glaze/msgpack.hpp"
+```
+
+Glaze provides first-class [MessagePack](https://msgpack.org/) support (spec 2.0). The same compile-time reflection metadata used for JSON works for MessagePack with no extra boilerplate, ensuring interoperability with Python, Ruby, Go, JavaScript, and other languages.
+
+Supported features:
+
+| Feature | Description |
+|---------|-------------|
+| Core types | nil, bool, integers, floats, strings, binary, arrays, maps |
+| Extension types | Generic `ext` support |
+| Timestamp extension | Type -1, all three formats (32, 64, 96 bit) |
+
+## Basic read/write
+
+```cpp
+struct point {
+    double x{};
+    double y{};
+};
+
+template <> struct glz::meta<point> {
+    using T = point;
+    static constexpr auto value = object(&T::x, &T::y);
+};
+
+point p{.x = 4.2, .y = 1.3};
+std::string buffer{};
+
+// Write MessagePack
+auto write_error = glz::write_msgpack(p, buffer);
+if (write_error) {
+    const auto message = glz::format_error(write_error, buffer);
+    // handle serialization failure
+}
+
+// Read MessagePack
+point decoded{};
+auto read_error = glz::read_msgpack(decoded, std::string_view{buffer});
+if (read_error) {
+    const auto message = glz::format_error(read_error, buffer);
+    // handle parse problems
+}
+```
+
+`glz::write_msgpack` and `glz::read_msgpack` work with any reflected type, STL container, or custom specialization. Check for success with `if (!ec)` (falsy = success, truthy = error).
+
+## File I/O
+
+```cpp
+struct user {
+    std::string name;
+    int64_t id{};
+    bool active{};
+};
+
+user u{.name = "Bailey", .id = 42, .active = true};
+
+std::vector<std::byte> buffer{};
+glz::write_file_msgpack(u, "user.bin", buffer);
+
+user restored{};
+glz::read_file_msgpack(restored, "user.bin", buffer);
+```
+
+## Extension type (glz::msgpack::ext)
+
+Embed custom raw payloads using `glz::msgpack::ext`:
+
+```cpp
+glz::msgpack::ext payload{5, {std::byte{0xCA}, std::byte{0xFE}}};
+auto encoded = glz::write_msgpack(payload);
+
+if (encoded) {
+    auto decoded = glz::read_msgpack<glz::msgpack::ext>(std::string_view{encoded.value()});
+    // decoded->type == 5, decoded->data == {0xCA, 0xFE}
+}
+```
+
+## Timestamp extension
+
+Glaze supports the MessagePack [timestamp extension](https://github.com/msgpack/msgpack/blob/master/spec.md#timestamp-extension-type) (type -1), enabling interoperability with other MessagePack implementations.
+
+```cpp
+glz::msgpack::timestamp ts{1700000000, 123456789}; // seconds, nanoseconds
+std::string buffer;
+auto ec = glz::write_msgpack(ts, buffer);
+
+glz::msgpack::timestamp decoded;
+ec = glz::read_msgpack(decoded, buffer);
+// decoded.seconds == 1700000000
+// decoded.nanoseconds == 123456789
+```
+
+Glaze automatically chooses the most compact timestamp format:
+
+| Format | Condition | Wire size |
+|--------|-----------|-----------|
+| Timestamp 32 | `nsec == 0` and `sec` fits in `uint32` | 6 bytes |
+| Timestamp 64 | `sec` fits in 34 bits | 10 bytes |
+| Timestamp 96 | All other cases (including negative seconds) | 15 bytes |
+
+`std::chrono::system_clock::time_point` is also directly supported:
+
+```cpp
+auto now = std::chrono::system_clock::now();
+std::string buffer;
+glz::write_msgpack(now, buffer);
+
+std::chrono::system_clock::time_point decoded;
+glz::read_msgpack(decoded, buffer);
+```
+
+## Binary buffers
+
+Contiguous byte buffers (`std::vector<std::byte>`, `std::vector<unsigned char>`, `std::span<std::byte>`) automatically use the compact MessagePack `bin*` tags:
+
+```cpp
+std::vector<std::byte> blob{std::byte{0x00}, std::byte{0x7F}};
+auto encoded = glz::write_msgpack(blob);
+
+std::vector<std::byte> restored;
+auto ec = glz::read_msgpack(restored, std::string_view{encoded.value()});
+```
+
+## Partial write and partial read
+
+Serialize only a subset of fields using JSON pointers:
+
+```cpp
+struct user {
+    std::string name;
+    int64_t id{};
+    bool active{};
+};
+
+template <> struct glz::meta<user> {
+    using T = user;
+    static constexpr auto value = object(&T::name, &T::id, &T::active);
+};
+
+static constexpr auto partial = glz::json_ptrs("/name");
+
+user u{.name = "Bailey", .id = 42, .active = true};
+auto encoded = glz::write_msgpack<partial>(u);
+// Only the "name" field is serialized
+```
+
+For partial reading (stop once tracked fields are found):
+
+```cpp
+auto ec = glz::read<glz::opts{.format = glz::MSGPACK, .partial_read = true}>(
+    decoded, std::string_view{payload});
+```
+
+## Low-level options
+
+The generic `glz::read`/`glz::write` interface with `.format = glz::MSGPACK` unlocks all options:
+
+```cpp
+// Allow unknown keys without error
+static constexpr glz::opts permissive{.format = glz::MSGPACK, .error_on_unknown_keys = false};
+user flexible{};
+glz::read<permissive>(flexible, std::string_view{payload});
+
+// Write structs as arrays (no keys, smaller output)
+static constexpr glz::opts compact{.format = glz::MSGPACK, .structs_as_arrays = true};
+glz::write<compact>(u, buffer);
+```

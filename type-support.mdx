@@ -1,0 +1,426 @@
+---
+title: "Type Support"
+description: "Complete reference for all C++ types Glaze supports — arrays, maps, nullable types, variants, enums, and more."
+keywords: ["type support", "STL", "std::vector", "std::optional", "std::variant", "enum", "std::tuple", "std::map"]
+---
+
+Glaze uses C++20 concepts to match types structurally rather than by exact name. This means that custom containers conforming to the same interfaces as the standard library types listed here will also work automatically.
+
+## Array types
+
+These types map to JSON arrays. Elements are serialized in order.
+
+| Type | Notes |
+|------|-------|
+| `std::array<T, N>` | Fixed-size, stack-allocated. |
+| `std::vector<T>` | Resizable. Default for most array use cases. |
+| `std::deque<T>` | Double-ended queue. |
+| `std::list<T>` | Doubly linked list. |
+| `std::forward_list<T>` | Singly linked list. |
+| `std::span<T>` | Non-owning view over a contiguous range. |
+| `std::set<T>` | Ordered set (sorted on read). |
+| `std::unordered_set<T>` | Unordered set. |
+| `std::tuple<Ts...>` | Compile-time mixed types; maps to a fixed-length JSON array. |
+| `glz::array` | Compile-time heterogeneous array, similar to `std::tuple`. |
+
+```cpp
+std::vector<int> v = {1, 2, 3};
+auto json = glz::write_json(v).value_or("error");
+// [1,2,3]
+
+std::tuple<int, std::string, double> t = {42, "hello", 3.14};
+auto json2 = glz::write_json(t).value_or("error");
+// [42,"hello",3.14]
+```
+
+## Object / map types
+
+These types map to JSON objects. Keys must be strings (or types that serialize as strings).
+
+| Type | Notes |
+|------|-------|
+| `std::map<K, V>` | Ordered map; keys sorted on output. |
+| `std::unordered_map<K, V>` | Unordered map. |
+| `std::pair<K, V>` | Single key-value pair. In an array context, pairs are concatenated into a single JSON object (see below). |
+| `glz::object` | Compile-time heterogeneous object with mixed value types. |
+
+```cpp
+std::map<std::string, int> m = {{"a", 1}, {"b", 2}};
+auto json = glz::write_json(m).value_or("error");
+// {"a":1,"b":2}
+```
+
+### `std::pair` special behavior
+
+A bare `std::pair` serializes as a single-entry JSON object. When `std::pair` appears in an array, Glaze **concatenates** all pairs into one JSON object:
+
+```cpp
+std::vector<std::pair<std::string, int>> pairs = {{"x", 1}, {"y", 2}};
+auto json = glz::write_json(pairs).value_or("error");
+// {"x":1,"y":2}
+```
+
+To disable concatenation and get a JSON array of objects instead, set the `concatenate` option to `false`:
+
+```cpp
+struct no_concat : glz::opts { bool concatenate = false; };
+glz::write<no_concat{}>(pairs, buffer);
+// [{"x":1},{"y":2}]
+```
+
+## Nullable types
+
+Nullable types map `null` in JSON to an empty/disengaged state, and any non-null value to the contained type.
+
+| Type | Behavior |
+|------|----------|
+| `std::optional<T>` | Null when disengaged; `T` value when engaged. |
+| `std::unique_ptr<T>` | Null when the pointer is null; `T` value otherwise. |
+| `std::shared_ptr<T>` | Same as `unique_ptr`. |
+| `T*` (raw pointer) | Null when `nullptr`; `T` value otherwise. Read-only for null pointers by default. |
+
+```cpp
+std::unique_ptr<int> ptr{};
+std::string buffer{};
+glz::write_json(ptr, buffer);  // "null"
+
+glz::read_json(ptr, "5");
+// *ptr == 5
+glz::write_json(ptr, buffer);  // "5"
+
+glz::read_json(ptr, "null");
+// ptr is now nullptr
+```
+
+By default, `skip_null_members = true` omits null members from JSON objects:
+
+```cpp
+struct S {
+    std::optional<int> x;
+    int y = 42;
+};
+
+S s{};
+glz::write_json(s, buffer);
+// {"y":42}   — x omitted because it's null
+```
+
+Set `skip_null_members = false` to write `null` explicitly:
+
+```cpp
+glz::write<glz::opts{.skip_null_members = false}>(s, buffer);
+// {"x":null,"y":42}
+```
+
+<Warning>
+Raw pointers (`T*`) are **not allocated** during deserialization by default. Reading into a null raw pointer returns `glz::error_code::invalid_nullable_read`. Enable allocation with the inheritable option `allocate_raw_pointers = true`, and remember to `delete` the allocated memory yourself. Prefer smart pointers to avoid memory management issues.
+</Warning>
+
+## Variants
+
+`std::variant<Ts...>` is fully supported for both reading and writing. Glaze can automatically deduce the active type from the JSON structure, or you can use an explicit tag field.
+
+```cpp
+std::variant<double, std::string> v = "hello";
+auto json = glz::write_json(v).value_or("error");
+// "hello"
+
+std::variant<int32_t, double> x = 44;
+glz::read_json(x, "33");
+// std::get<int32_t>(x) == 33
+```
+
+Auto-deduction works when the variant contains at most one type matching each fundamental JSON category (string, number, object, array, boolean). For ambiguous cases — multiple number types, multiple object types — Glaze tries each alternative in order.
+
+For explicit control over type selection, define a tag in `glz::meta<VariantType>`:
+
+```cpp
+using tagged_variant = std::variant<put_action, delete_action>;
+
+template <>
+struct glz::meta<tagged_variant> {
+    static constexpr std::string_view tag = "action";
+    static constexpr auto ids = std::array{"PUT", "DELETE"};
+};
+```
+
+See variant handling (see [Type Support](/type-support)) for auto-deduction rules, tagged variants, smart pointer alternatives, and the ambiguity resolution strategy.
+
+## Enums
+
+By default, enums serialize as their underlying integer value — no `glz::meta` is required:
+
+```cpp
+enum class Status { Active = 0, Inactive = 1 };
+
+Status s = Status::Active;
+glz::write_json(s, buffer);  // 0
+```
+
+To serialize as strings, register the enum values in `glz::meta` using `glz::enumerate`:
+
+```cpp
+enum class Color { Red, Green, Blue };
+
+template <>
+struct glz::meta<Color> {
+    using enum Color;
+    static constexpr auto value = glz::enumerate(Red, Green, Blue);
+};
+```
+
+```cpp
+Color c = Color::Red;
+glz::write_json(c, buffer);  // "Red"
+```
+
+### Automatic enum strings with reflection libraries
+
+For projects with many enums, use a compile-time enum reflection library to generate metadata automatically rather than writing it per type:
+
+<Tabs>
+  <Tab title="magic_enum">
+```cpp
+#include <glaze/glaze.hpp>
+#include <magic_enum/magic_enum.hpp>
+
+namespace glz {
+template <typename T>
+    requires std::is_enum_v<T>
+struct meta<T> {
+    static constexpr auto keys  = magic_enum::enum_names<T>();
+    static constexpr auto value = magic_enum::enum_values<T>();
+};
+}
+```
+  </Tab>
+  <Tab title="enchantum">
+```cpp
+#include <glaze/glaze.hpp>
+#include <enchantum/enchantum.hpp>
+#include <enchantum/entries.hpp>
+
+namespace glz {
+template <typename T>
+    requires std::is_enum_v<T>
+struct meta<T> {
+    static constexpr auto keys  = enchantum::names<T>;
+    static constexpr auto value = enchantum::values<T>;
+};
+}
+```
+  </Tab>
+  <Tab title="P2996 (C++26)">
+```cpp
+// With C++26 P2996 reflection, enable automatic enum strings via opts
+struct reflect_enums_opts : glz::opts {
+    bool reflect_enums = true;
+};
+
+enum class Color { Red, Green, Blue };
+Color c = Color::Green;
+
+auto json = glz::write<reflect_enums_opts{}>(c).value_or("error");
+// "Green"
+```
+  </Tab>
+</Tabs>
+
+See [metadata](/metadata) for enum string configuration for library comparison and setup details.
+
+## String types
+
+| Type | Notes |
+|------|-------|
+| `std::string` | Full read/write support. |
+| `std::string_view` | Write-only (non-owning). |
+| `std::filesystem::path` | Serializes as a string. On GCC and MSVC, requires a `glz::meta` specialization when using pure reflection. |
+| `std::bitset<N>` | Serializes as a binary string (e.g., `"10101010"`). |
+
+## Chrono types
+
+| Type | Serialization |
+|------|--------------|
+| `std::chrono::duration<Rep, Period>` | Numeric count of ticks. |
+| `std::chrono::system_clock::time_point` | ISO 8601 string in JSON; native datetime in TOML. |
+| `std::chrono::steady_clock::time_point` | Numeric count. |
+| `std::chrono::high_resolution_clock::time_point` | Numeric count. |
+| `std::chrono::year_month_day` | TOML Local Date. |
+| `std::chrono::hh_mm_ss<Duration>` | TOML Local Time. |
+
+## `std::expected`
+
+`std::expected<T, E>` is supported. The expected value serializes as it would normally; the unexpected value serializes as a JSON object with an `"unexpected"` key:
+
+```json
+{"unexpected": "my error string"}
+```
+
+## `glz::skip` — acknowledge a key without storing it
+
+Register `glz::skip` in your `glz::meta` to accept a JSON key during reading without mapping it to any C++ member:
+
+```cpp
+struct S {
+    int i{};
+};
+
+template <>
+struct glz::meta<S> {
+    static constexpr auto value = glz::object("key_to_skip", glz::skip{}, &S::i);
+};
+```
+
+```cpp
+std::string buffer = R"({"key_to_skip": [1,2,3], "i": 7})";
+S s{};
+glz::read_json(s, buffer);
+// [1,2,3] is skipped; s.i == 7
+```
+
+`glz::skip` prevents `error_on_unknown_keys` from triggering for that key.
+
+## `glz::hide` — expose to API but not JSON
+
+`glz::hide` makes a field accessible via the JSON pointer API while excluding it from JSON serialization output:
+
+```cpp
+struct hide_struct {
+    int i = 287;
+    double d = 3.14;
+    std::string hello = "Hello World";
+};
+
+template <>
+struct glz::meta<hide_struct> {
+    using T = hide_struct;
+    static constexpr auto value = glz::object(
+        &T::i, &T::d,
+        "hello", glz::hide{&T::hello}
+    );
+};
+```
+
+```cpp
+hide_struct s{};
+auto b = glz::write_json(s).value_or("error");
+// {"i":287,"d":3.14}   — "hello" is hidden from JSON output
+```
+
+## `glz::quoted_num` — numbers as quoted strings
+
+Use `glz::quoted_num` to read and write a numeric field as a quoted JSON string (`"123"` instead of `123`):
+
+```cpp
+struct A {
+    double x;
+    std::vector<uint32_t> y;
+};
+
+template <>
+struct glz::meta<A> {
+    static constexpr auto value = glz::object(
+        "x", glz::quoted_num<&A::x>,
+        "y", glz::quoted_num<&A::y>
+    );
+};
+```
+
+Corresponding JSON:
+
+```json
+{"x": "3.14", "y": ["1", "2", "3"]}
+```
+
+The quoted number strings are parsed directly into `double` and `std::vector<uint32_t>`.
+
+## NDJSON (Newline Delimited JSON)
+
+`std::vector<T>` and `std::tuple` can be read and written in NDJSON format (one JSON value per line):
+
+```cpp
+std::vector<std::string> x = {"Hello", "World", "Ice", "Cream"};
+std::string s = glz::write_ndjson(x).value_or("error");
+// Hello
+// World
+// Ice
+// Cream
+
+auto ec = glz::read_ndjson(x, s);
+```
+
+NDJSON is useful for log files, streaming pipelines, and large datasets where you want to process one record at a time.
+
+## `glz::generic` and `glz::lazy_json`
+
+For working with JSON of unknown or dynamic shape:
+
+```cpp
+// glz::generic — fully parsed DOM
+glz::generic json{};
+std::string buffer = R"([5,"Hello World",{"pi":3.14}])";
+glz::read_json(json, buffer);
+assert(json[2]["pi"].get<double>() == 3.14);
+
+// glz::lazy_json — on-demand parsing (only parses what you access)
+std::string src = R"({"name":"John","age":30,"city":"New York"})";
+auto result = glz::lazy_json(src);
+if (result) {
+    auto age = (*result)["age"].get<int>();  // parses only "age"
+}
+```
+
+`glz::lazy_json` is ideal for extracting a few fields from large JSON documents without parsing the entire structure.
+
+## `glz::obj` and `glz::arr` — inline JSON construction
+
+Build and serialize heterogeneous JSON structures on the stack without defining a struct:
+
+```cpp
+auto obj = glz::obj{
+    "pi",    3.14,
+    "happy", true,
+    "name",  "Stephen",
+    "arr",   glz::arr{"Hello", "World", 2}
+};
+
+std::string s{};
+glz::write_json(obj, s);
+// {"pi":3.14,"happy":true,"name":"Stephen","arr":["Hello","World",2]}
+```
+
+This is significantly faster than `glz::generic` for building JSON output because no dynamic allocation is required.
+
+## `glz::merge` — combine multiple objects
+
+`glz::merge` joins multiple JSON-object-compatible types into a single serialized object:
+
+```cpp
+glz::obj o{"pi", 3.141};
+std::map<std::string_view, int> map = {{"a", 1}, {"b", 2}, {"c", 3}};
+
+auto merged = glz::merge{o, map};
+
+std::string s{};
+glz::write_json(merged, s);
+// {"pi":3.141,"a":1,"b":2,"c":3}
+```
+
+`glz::merge` stores references to its arguments, so no copies are made.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Variant Handling" icon="git-branch" href="/type-support">
+    Auto-deduction, tagged variants, smart pointer alternatives, and ambiguity resolution.
+  </Card>
+  <Card title="Enum Reflection" icon="list" href="/metadata">
+    Automatic enum-to-string serialization with magic_enum, enchantum, and simple_enum.
+  </Card>
+  <Card title="Metadata and glz::meta" icon="tag" href="/metadata">
+    Register enums, boolean flags, and custom read/write behavior.
+  </Card>
+  <Card title="Compile-Time Options" icon="sliders" href="/options">
+    Control null handling, concatenation, and output format.
+  </Card>
+</CardGroup>

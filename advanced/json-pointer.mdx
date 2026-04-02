@@ -1,0 +1,188 @@
+---
+title: "JSON Pointer"
+description: "Direct memory access via JSON pointer syntax"
+---
+
+Glaze implements [RFC 6901 JSON Pointer](https://datatracker.ietf.org/doc/html/rfc6901) syntax for accessing deeply nested values in C++ objects and JSON buffers without requiring knowledge of the enclosing class.
+
+---
+
+## Accessing C++ objects
+
+### `glz::get` — read a value by path
+
+```cpp
+my_struct s{};
+auto d = glz::get<double>(s, "/d");
+// d.value() is a std::reference_wrapper<double> pointing into s
+```
+
+### `glz::set` — write a value by path
+
+```cpp
+my_struct s{};
+glz::set(s, "/d", 42.0);
+// s.d == 42.0
+```
+
+Paths work with deeply nested objects, tuples, and anything serializable:
+
+```cpp
+auto tuple = std::make_tuple(3, 2.7, std::string("curry"));
+glz::set(tuple, "/0", 5);
+// std::get<0>(tuple) == 5
+```
+
+### `glz::seek` — call a lambda on a nested value
+
+```cpp
+my_struct s{};
+std::any a{};
+glz::seek([&](auto& value) { a = value; }, s, "/hello");
+// a holds the value at s.hello
+```
+
+---
+
+## Accessing JSON buffers
+
+### `glz::get_as_json` — extract a typed value
+
+Parses only as far as the targeted value; the rest of the document is not validated.
+
+```cpp
+std::string s = R"({"obj":{"x":5.5}})";
+auto z = glz::get_as_json<double, "/obj/x">(s);
+// z == 5.5
+```
+
+### `glz::get_sv_json` — get a `string_view` to a value
+
+Returns a `std::string_view` into the original buffer. More efficient than constructing a new value when you only need to inspect it.
+
+```cpp
+std::string s = R"({"obj":{"x":5.5}})";
+auto view = glz::get_sv_json<"/obj/x">(s);
+// view == "5.5"
+```
+
+### `glz::read_as_json` — read from a path into an object
+
+```cpp
+Thing thing{};
+glz::read_as_json(thing, "/vec3", "[7.6, 1292.1, 0.333]");
+// thing.vec3.x == 7.6, .y == 1292.1, .z == 0.333
+
+glz::read_as_json(thing, "/vec3/2", "999.9");
+// thing.vec3.z == 999.9
+```
+
+---
+
+## Modifying JSON buffers
+
+### `glz::write_at` — overwrite a value at a path
+
+**Compile-time path:**
+
+```cpp
+std::string buffer = R"({"action":"DELETE","data":{"x":10}})";
+glz::write_at<"/action">(R"("GO!")", buffer);
+// buffer == R"({"action":"GO!","data":{"x":10}})"
+```
+
+**Runtime path:**
+
+```cpp
+std::string buffer = R"({"users":[{"name":"Alice"},{"name":"Bob"}]})";
+size_t idx = 1;
+std::string path = "/users/" + std::to_string(idx) + "/name";
+glz::write_at(path, R"("Charlie")", buffer);
+// buffer == R"({"users":[{"name":"Alice"},{"name":"Charlie"}]})"
+```
+
+### `glz::get_view_json` — raw span to a JSON fragment
+
+Returns a `std::span` pointing to the raw JSON bytes at the given path.
+
+```cpp
+std::string buffer = R"({"obj":{"x":5.5}})";
+auto view = glz::get_view_json<"/obj/x">(buffer);
+// std::string_view{view->data(), view->size()} == "5.5"
+
+// Get an entire sub-object
+auto sub = glz::get_view_json("/data", buffer);
+// Returns span over {"x":10,"y":200}
+```
+
+---
+
+## Runtime vs. compile-time paths
+
+| Feature | Compile-time | Runtime |
+|---------|--------------|---------|
+| Path specification | Template parameter | Function argument |
+| Path validation | Compile time | Runtime |
+| Best for | Fixed, known paths | Dynamic path construction |
+| Syntax | `glz::write_at<"/path">(value, buf)` | `glz::write_at("/path", value, buf)` |
+
+Both forms:
+- Support the full JSON Pointer syntax
+- Handle RFC 6901 escape sequences (`~0` for `~`, `~1` for `/`)
+- Work with nested objects and arrays
+- Return the same error types
+
+---
+
+## RFC 6901 escape sequences
+
+Keys that contain `/` or `~` must be escaped:
+
+```cpp
+std::string buffer = R"({"a/b":1,"c~d":2})";
+
+glz::write_at("/a~1b", "10", buffer);  // key "a/b"  → ~1
+glz::write_at("/c~0d", "20", buffer);  // key "c~d"  → ~0
+// buffer == R"({"a/b":10,"c~d":20})"
+```
+
+---
+
+## Error handling
+
+```cpp
+std::string buffer = R"({"a":1})";
+
+auto view = glz::get_view_json("/nonexistent", buffer);
+if (!view) {
+   // view.error().ec == glz::error_code::key_not_found
+}
+
+auto ec = glz::write_at("/nonexistent", "42", buffer);
+if (ec) {
+   // Path not found; buffer is unchanged
+}
+```
+
+---
+
+## Using JSON Pointer with `glz::generic`
+
+```cpp
+glz::generic json{};
+glz::read_json(json, R"({"names":["Alice","Bob"],"count":2})");
+
+// Extract a container
+auto names = glz::get<std::vector<std::string>>(json, "/names");
+// names->size() == 2
+
+// Extract a primitive (returns reference_wrapper)
+auto count = glz::get<double>(json, "/count");
+// count->get() == 2.0
+```
+
+---
+
+## JMESPath querying
+
+For more complex querying beyond single-path access, Glaze also supports JMESPath syntax. See the JMESPath documentation for details.

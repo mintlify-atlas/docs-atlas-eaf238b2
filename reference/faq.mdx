@@ -1,0 +1,172 @@
+---
+title: "FAQ"
+description: "Frequently asked questions about Glaze"
+---
+
+<AccordionGroup>
+
+  <Accordion title="What happens when JSON input is missing fields?">
+    Input JSON can be partial — it can include as few as a single value. Only the fields present in the JSON are modified. Fields absent from the input retain whatever values were already on the C++ object.
+
+    JSON pointer syntax is also supported, which allows you to change a single element in an array without affecting the rest.
+  </Accordion>
+
+  <Accordion title="How are unknown keys handled?">
+    By default, unknown keys are treated as errors. To silently skip them instead, set `error_on_unknown_keys` to `false` at compile time:
+
+    ```cpp
+    glz::read<glz::opts{.error_on_unknown_keys = false}>(obj, buffer);
+    ```
+
+    This is useful when consuming JSON from external sources that may include extra fields your struct does not model.
+  </Accordion>
+
+  <Accordion title="Can I specify default values?">
+    Yes. Defaults come from the C++ struct itself — whatever values you initialize your members with are the defaults used before any JSON is applied.
+
+    ```cpp
+    struct my_struct {
+        std::string my_string = "my default value";
+        int count = 0;
+    };
+    ```
+
+    If the JSON does not include a field, the default value from the struct definition is preserved.
+  </Accordion>
+
+  <Accordion title="Do I need to specify the complete JSON structure?">
+    No. You only need to define the portion you want serialized. Any member that is not exposed (by omitting it from `glz::meta`, or simply not included in the reflected struct) will not appear in the JSON output and will not be read from JSON input.
+  </Accordion>
+
+  <Accordion title="Is write/read deterministic?">
+    Yes. Glaze is deterministic and supports round-tripping, with one caveat: some C++ containers do not guarantee deterministic ordering.
+
+    - **Structs** are fully deterministic — field order is fixed at compile time.
+    - **`std::map`** is deterministic (ordered by key).
+    - **`std::unordered_map`** is not deterministic.
+
+    Floating point numbers use round-trippable algorithms, so a value written to JSON and read back is guaranteed to produce the same floating point value.
+  </Accordion>
+
+  <Accordion title="How do I handle errors without exceptions?">
+    Glaze is designed to work without exceptions. Read and write functions return `glz::error_ctx` (or `glz::expected<T, glz::error_ctx>`), which you check directly:
+
+    ```cpp
+    my_struct obj{};
+    auto ec = glz::read_json(obj, buffer);
+    if (ec) {
+        std::string msg = glz::format_error(ec, buffer);
+        // handle error
+    }
+    ```
+
+    Glaze compiles cleanly with `-fno-exceptions` and `-fno-rtti`. For callers that prefer exception-based APIs, see the optional [Glaze Exceptions](https://stephenberry.github.io/glaze/exceptions/) helpers.
+  </Accordion>
+
+  <Accordion title="What is the difference between glz::write_json(obj) and glz::write_json(obj, buffer)?">
+    The two-argument form writes into an existing `std::string` buffer and returns `glz::error_ctx`:
+
+    ```cpp
+    std::string buffer{};
+    auto ec = glz::write_json(obj, buffer);
+    if (ec) { /* handle error */ }
+    ```
+
+    The single-argument form allocates and returns a `glz::expected<std::string, glz::error_ctx>`:
+
+    ```cpp
+    auto result = glz::write_json(obj);
+    std::string json = result.value_or("error");
+    ```
+
+    The two-argument form is preferred when you want to reuse an existing buffer and avoid repeated allocations, which is important for performance-sensitive code.
+  </Accordion>
+
+  <Accordion title="How do I use Glaze with non-aggregate types (classes with constructors)?">
+    For standard C++23, use `glz::meta` to explicitly register the members:
+
+    ```cpp
+    class MyClass {
+    public:
+        std::string name;
+        int value;
+
+        MyClass() = default;
+        MyClass(std::string n, int v) : name(std::move(n)), value(v) {}
+    };
+
+    template <>
+    struct glz::meta<MyClass> {
+        using T = MyClass;
+        static constexpr auto value = glz::object(&T::name, &T::value);
+    };
+    ```
+
+    With [C++26 P2996 reflection](/reference/p2996-reflection) enabled (GCC 16+ or Bloomberg clang-p2996), classes with constructors, virtual functions, and inheritance serialize automatically without any `glz::meta`.
+  </Accordion>
+
+  <Accordion title="What's the fastest way to use Glaze?">
+    A few practices maximize performance:
+
+    - **Reuse buffers.** Pass an existing `std::string` to `glz::write_json(obj, buffer)` and `glz::read_json(obj, buffer)` rather than constructing new strings each call.
+    - **Use a non-const `std::string` for input.** This allows Glaze to add temporary null-termination padding, which enables faster parsing paths.
+    - **Avoid `std::unordered_map` when key order matters.** Glaze handles out-of-order keys efficiently, but deterministic containers are generally faster to reason about.
+    - **Use `glz::opts{.minified = true}` for known-minified input** to skip whitespace handling.
+    - **Prefer `glz::obj` / `glz::arr` for ad-hoc JSON logging** — these stack-allocate their structures and are faster than `glz::generic`.
+  </Accordion>
+
+  <Accordion title="How do I skip unknown JSON keys?">
+    Set `error_on_unknown_keys = false` in your options:
+
+    ```cpp
+    auto ec = glz::read<glz::opts{.error_on_unknown_keys = false}>(obj, buffer);
+    ```
+
+    If you want to acknowledge that a specific key exists (to suppress errors) but do not want to store its value, register a `glz::skip` placeholder in `glz::meta`:
+
+    ```cpp
+    template <>
+    struct glz::meta<S> {
+        static constexpr auto value = glz::object("ignored_key", glz::skip{}, &S::i);
+    };
+    ```
+  </Accordion>
+
+  <Accordion title="Can I read/write private struct members?">
+    Yes. Add a `glz::meta` specialization that lists the private members, and declare it as a `friend` inside your class:
+
+    ```cpp
+    class private_fields_t {
+    private:
+        double cash = 22.0;
+        std::string currency = "$";
+
+        friend struct glz::meta<private_fields_t>;
+    };
+
+    template <>
+    struct glz::meta<private_fields_t> {
+        using T = private_fields_t;
+        static constexpr auto value = glz::object(&T::cash, &T::currency);
+    };
+    ```
+
+    With [C++26 P2996 reflection](/reference/p2996-reflection), private members are accessible automatically via `access_context::unchecked()` — no `friend` declaration is needed for automatic reflection.
+  </Accordion>
+
+  <Accordion title="What compilers and standards are supported?">
+    Glaze requires **C++23**. It is tested on:
+
+    - **Clang** 18+ (macOS, Linux, Windows)
+    - **GCC** 13+ (Linux)
+    - **MSVC** 2022 (Windows)
+    - **Apple Clang** (latest Xcode)
+
+    Both 32-bit and 64-bit targets are supported. Big-endian systems (e.g., s390x) are tested via QEMU emulation.
+
+    MSVC requires the `/Zc:preprocessor` flag for standard-conformant preprocessor behavior.
+
+    For [C++26 P2996 reflection](/reference/p2996-reflection), GCC 16+ or Bloomberg clang-p2996 is required.
+  </Accordion>
+
+</AccordionGroup>

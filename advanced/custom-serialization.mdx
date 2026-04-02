@@ -1,0 +1,226 @@
+---
+title: "Custom Serialization"
+description: "Custom read/write for user-defined types"
+---
+
+Glaze provides two approaches to custom serialization:
+
+1. **`from`/`to` specializations** — full control over how an entire type is parsed or serialized.
+2. **`glz::custom` wrapper** — per-field custom functions inside `glz::meta`.
+
+---
+
+## `from` / `to` specializations
+
+Specialize `glz::from<Format, T>` and `glz::to<Format, T>` in the `glz` namespace to take complete control of reading and writing for a type.
+
+Glaze provides `parse` and `serialize` helpers so you can delegate to existing built-in logic for standard types.
+
+```cpp
+struct date {
+   uint64_t    data;
+   std::string human_readable;
+};
+
+namespace glz {
+   template <>
+   struct from<JSON, date> {
+      template <auto Opts>
+      static void op(date& value, is_context auto&& ctx, auto&& it, auto&& end)
+      {
+         // Parse the JSON string into human_readable, then convert
+         parse<JSON>::op<Opts>(value.human_readable, ctx, it, end);
+         value.data = std::stoi(value.human_readable);
+      }
+   };
+
+   template <>
+   struct to<JSON, date> {
+      template <auto Opts>
+      static void op(date& value, is_context auto&& ctx, auto&& b, auto&& ix) noexcept
+      {
+         value.human_readable = std::to_string(value.data);
+         serialize<JSON>::op<Opts>(value.human_readable, ctx, b, ix);
+      }
+   };
+}
+
+// Usage
+date d{};
+d.data = 55;
+std::string s;
+glz::write_json(d, s);  // s == "\"55\""
+
+d.data = 0;
+glz::read_json(d, s);
+// d.data == 55
+```
+
+### Parameter reference
+
+**`from` (reading):**
+- `value` — the object being populated
+- `ctx` — context holding runtime options and error state (`is_context auto&&`)
+- `it` — iterator at the current position in the input buffer
+- `end` — iterator at the end of the input buffer
+
+**`to` (writing):**
+- `value` — the object being serialized
+- `ctx` — context holding runtime options
+- `b` — output buffer
+- `ix` — current write index in the output buffer
+
+The `Opts` template parameter carries compile-time options so the custom specialization participates in the same option system as built-in types.
+
+---
+
+### UUID example
+
+```cpp
+namespace glz {
+   template <>
+   struct from<JSON, uuid_t> {
+      template <auto Opts>
+      static void op(uuid_t& uuid, is_context auto&& ctx, auto&& it, auto&& end)
+      {
+         // Use a fixed-size string_view to avoid heap allocation
+         std::string_view str = "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
+         parse<JSON>::op<Opts>(str, ctx, it, end);
+         uuid = uuid_lib::uuid_from_string_view(str);
+      }
+   };
+
+   template <>
+   struct to<JSON, uuid_t> {
+      template <auto Opts>
+      static void op(const uuid_t& uuid, is_context auto&& ctx, auto&& b, auto&& ix) noexcept
+      {
+         std::string str = uuid_lib::uuid_to_string(uuid);
+         serialize<JSON>::op<Opts>(str, ctx, b, ix);
+      }
+   };
+}
+```
+
+---
+
+## `glz::custom` wrapper
+
+Use `glz::custom<read_fn, write_fn>` inside `glz::meta` to customize a single field without specializing the whole type. See the [Wrappers](/advanced/wrappers) page for a full example.
+
+```cpp
+template <>
+struct glz::meta<custom_encoding> {
+   using T = custom_encoding;
+   static constexpr auto value = glz::object(
+      "x", glz::custom<&T::read_x, &T::write_x>,
+      "y", &T::y
+   );
+};
+```
+
+<Tip>
+For read lambdas, both the object and value parameter types must be concrete (not `auto`). Glaze needs to know the target type before decoding.
+</Tip>
+
+---
+
+## Bitfields
+
+C++ bitfields cannot be referenced by pointer-to-member, so they require `glz::custom` adapters:
+
+```cpp
+struct bitfield_struct_t {
+   uint8_t f1 : 4{};
+   uint8_t f2 : 4{};
+   uint8_t f3{};
+};
+
+template <>
+struct glz::meta<bitfield_struct_t> {
+   using T = bitfield_struct_t;
+
+   static constexpr auto read_f1  = [](T& self, uint8_t v) { self.f1 = v; };
+   static constexpr auto write_f1 = [](const T& self) { return static_cast<uint8_t>(self.f1); };
+   static constexpr auto read_f2  = [](T& self, uint8_t v) { self.f2 = v; };
+   static constexpr auto write_f2 = [](const T& self) { return static_cast<uint8_t>(self.f2); };
+
+   static constexpr auto value = glz::object(
+      "f1", glz::custom<read_f1, write_f1>,
+      "f2", glz::custom<read_f2, write_f2>,
+      "f3", &T::f3   // ordinary members still use direct pointers
+   );
+};
+```
+
+---
+
+## `mimic` — declaring serialization equivalence
+
+When a custom type serializes identically to a standard type, declare that relationship with `using mimic = <type>;` in `glz::meta`. This enables:
+
+- **Map keys** — no double-quoting
+- **Variants** — correct type deduction
+- **JSON Schema** — accurate schema generation
+
+```cpp
+struct my_key {
+   std::string value{};
+   auto operator<=>(const my_key&) const = default;
+};
+
+template <>
+struct glz::meta<my_key> {
+   using mimic = std::string;   // serializes as a plain string
+   static constexpr auto value = &my_key::value;
+};
+
+std::map<my_key, int> m{{{"hello"}, 42}};
+// Produces: {"hello":42}  (not {"{\"value\":\"hello\"}":42})
+```
+
+Available concepts for introspecting mimic relationships: `glz::has_mimic<T>`, `glz::mimic_type<T>`, `glz::mimics<T, Target>`, `glz::mimics_str_t<T>`, `glz::mimics_num_t<T>`, `glz::mimics_bool_t<T>`.
+
+---
+
+## Auto-inference for `glz::custom`
+
+Glaze infers the JSON type from the read function's parameter type, which enables custom types to work in `std::variant` without needing `mimic`:
+
+| Read parameter | Inferred JSON type |
+|---------------|--------------------|
+| `double`, `int`, … | Number |
+| `std::string`, `std::string_view` | String |
+| `bool` | Boolean |
+
+```cpp
+struct Amount {
+   double value{};
+};
+
+template <>
+struct glz::meta<Amount> {
+   static constexpr auto read_fn  = [](Amount& a, const double& v) { a.value = v; };
+   static constexpr auto write_fn = [](const Amount& a) -> const double& { return a.value; };
+   static constexpr auto value    = glz::custom<read_fn, write_fn>;
+};
+
+// Works in std::variant — Glaze infers Amount is numeric
+std::variant<std::string, Amount> v;
+glz::read_json(v, "42.5");  // → Amount{42.5}
+```
+
+---
+
+## Resolving ambiguous partial specializations
+
+If your custom `from`/`to` specialization conflicts with an existing Glaze partial specialization (e.g., for `readable_array_t`), set `custom_read` or `custom_write` in `glz::meta` to disambiguate:
+
+```cpp
+template <class T> requires std::derived_from<T, vec_t>
+struct glz::meta<T> {
+   static constexpr auto custom_read = true;
+};
+```
+
+Glaze checks for these flags before applying its own partial specializations.

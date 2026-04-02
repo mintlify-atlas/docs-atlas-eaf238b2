@@ -1,0 +1,101 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "Glaze",
+  "projectDescription": "An extremely fast, header-only C++23 library for JSON, BEVE, CBOR, CSV, MessagePack, TOML, and YAML serialization with compile-time reflection.",
+  "theme": "luma",
+  "primaryColor": "#3B82F6",
+  "lightColor": "#EFF6FF",
+  "darkColor": "#1E3A5F",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "installation",
+              "quickstart"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "reflection",
+              "metadata",
+              "options",
+              "error-handling",
+              "type-support"
+            ]
+          },
+          {
+            "group": "Formats",
+            "pages": [
+              "formats/json",
+              "formats/beve",
+              "formats/cbor",
+              "formats/csv",
+              "formats/messagepack",
+              "formats/toml",
+              "formats/yaml"
+            ]
+          },
+          {
+            "group": "Advanced",
+            "pages": [
+              "advanced/wrappers",
+              "advanced/custom-serialization",
+              "advanced/json-pointer",
+              "advanced/json-schema",
+              "advanced/json-rpc",
+              "advanced/networking",
+              "advanced/performance"
+            ]
+          },
+          {
+            "group": "Reference",
+            "pages": [
+              "reference/p2996-reflection",
+              "reference/faq"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Pure compile-time reflection — no macros or metadata required for aggregate structs",
+    "Extremely fast JSON read/write (1200+ MB/s read, 1396+ MB/s write)",
+    "Multi-format support: JSON, BEVE, CBOR, CSV, MessagePack, TOML, YAML, EETF",
+    "Header-only with no external dependencies for core serialization",
+    "C++26 P2996 reflection support for non-aggregate types and unlimited struct members",
+    "No exceptions and no RTTI required",
+    "JSON Schema generation from C++ types",
+    "JSON-RPC 2.0 support",
+    "HTTP server/client and WebSocket networking (ASIO-based)",
+    "Compile-time options (glz::opts) for full read/write customization"
+  ],
+  "publicApiSurface": [
+    "glz::read_json / glz::write_json",
+    "glz::read_beve / glz::write_beve",
+    "glz::read_cbor / glz::write_cbor",
+    "glz::read_csv / glz::write_csv",
+    "glz::read_msgpack / glz::write_msgpack",
+    "glz::read_toml / glz::write_toml",
+    "glz::read_yaml / glz::write_yaml",
+    "glz::read<opts> / glz::write<opts>",
+    "glz::meta<T>",
+    "glz::reflect<T>",
+    "glz::for_each_field",
+    "glz::opts / glz::opts_size",
+    "glz::expected / glz::error_ctx",
+    "glz::format_error",
+    "glz::prettify_json / glz::minify_json",
+    "glz::write_json_schema",
+    "glz::generic / glz::lazy_json",
+    "glz::obj / glz::arr / glz::merge",
+    "glz::custom / glz::read_constraint",
+    "glz::basic_istream_buffer / glz::basic_ostream_buffer"
+  ]
+}

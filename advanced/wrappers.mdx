@@ -1,0 +1,433 @@
+---
+title: "Wrappers"
+description: "Per-field read/write behavior modifiers"
+---
+
+Wrappers modify per-field read/write behavior at compile time without changing your C++ class. You declare them inside `glz::meta` (or a `struct glaze` inner struct) alongside the member pointer they apply to.
+
+```cpp
+template <>
+struct glz::meta<MyType> {
+   using T = MyType;
+   static constexpr auto value = glz::object(
+      "field", glz::some_wrapper<&T::field>
+   );
+};
+```
+
+## Quick reference
+
+| Wrapper | Effect |
+|---------|--------|
+| `glz::quoted_num<&T::x>` | Read/write numbers as JSON strings |
+| `glz::raw_string<&T::x>` | Skip escape processing for strings |
+| `glz::bools_as_numbers<&T::x>` | Serialize booleans as `0`/`1` |
+| `glz::unquoted<&T::x>` | Write strings without surrounding quotes |
+| `glz::cast<&T::x, CastType>` | Cast to another type for parse/serialize |
+| `glz::custom<&T::read, &T::write>` | Call custom read/write functions |
+| `glz::manage<&T::x, &T::read_x, &T::write_x>` | Lifecycle hooks around read/write |
+| `glz::read_constraint<&T::x, fn, "msg">` | Validate value after reading |
+| `glz::partial_read<&T::x>` | Read existing fields only, then exit |
+| `glz::invoke<&T::func>` | Invoke a function with JSON array input |
+| `glz::write_float32<&T::x>` | Write with float32 maximum precision |
+| `glz::write_float64<&T::x>` | Write with float64 maximum precision |
+| `glz::write_float_full<&T::x>` | Write with full precision |
+| `glz::float_format<&T::x, "{:.2f}">` | Format float via `std::format` (C++23) |
+| `glz::max_length<&T::x, N>` | Limit string/array length on read |
+| `glz::as_array<&T::member>` | Treat a struct as a positional array |
+| `glz::append_arrays<&T::x>` | Append to arrays instead of overwriting |
+| `glz::quoted<&T::x>` | Round-trip a value through a quoted JSON string |
+| `glz::string_as_number<&T::x>` | Read numbers into strings / write strings as numbers |
+| `glz::escaped<&T::string>` | Re-enable escape processing (opposite of `raw_string`) |
+| `glz::escape_bytes<&T::x>` | Treat a `char` array or vector as a raw byte sequence, fully escaped |
+
+---
+
+## Wrapper details
+
+<AccordionGroup>
+
+<Accordion title="quoted_num — numbers as strings">
+
+Read and write numbers as JSON strings. More efficient than `glz::quoted` when the field is numeric.
+
+```cpp
+struct foo {
+   int x{};
+
+   struct glaze {
+      using T = foo;
+      static constexpr auto value = glz::object("x", glz::quoted_num<&T::x>);
+   };
+};
+
+// Input:  {"x":"5"}
+// Output: {"x":"5"}
+foo obj{};
+glz::read_json(obj, R"({"x":"5"})");
+// obj.x == 5
+```
+
+**Global option:** add `bool quoted_num = true;` to a custom options struct.
+
+</Accordion>
+
+<Accordion title="raw_string — skip escape processing">
+
+Do not decode or encode escaped characters. Useful when you know the input has no escape sequences, or you want to pass through raw JSON strings.
+
+```cpp
+struct raw_stuff_wrapper {
+   raw_stuff data{};
+
+   struct glaze {
+      using T = raw_stuff_wrapper;
+      static constexpr auto value{glz::raw_string<&T::data>};
+   };
+};
+
+raw_stuff_wrapper obj{};
+std::string buffer = R"({"a":"Hello\nWorld","b":"Hello World"})";
+glz::read_json(obj, buffer);
+// obj.data.a == R"(Hello\nWorld)"  — escape is NOT decoded
+```
+
+**Global option:** add `bool raw_string = true;` to a custom options struct.
+
+</Accordion>
+
+<Accordion title="bools_as_numbers — booleans as 0/1">
+
+Serialize and deserialize `bool` fields as integers.
+
+```cpp
+struct bools_as_numbers_struct {
+   bool a{};
+   bool b{};
+   bool c{};
+
+   struct glaze {
+      using T = bools_as_numbers_struct;
+      static constexpr auto value = glz::object(
+         "a", glz::bools_as_numbers<&T::a>,
+         "b", glz::bools_as_numbers<&T::b>,
+         &T::c
+      );
+   };
+};
+
+// Input:  {"a":1,"b":0,"c":true}
+// obj.a == true, obj.b == false, obj.c == true
+// Output: {"a":1,"b":0,"c":true}
+```
+
+**Global option:** add `bool bools_as_numbers = true;` to a custom options struct.
+
+</Accordion>
+
+<Accordion title="unquoted — write strings without quotes">
+
+Write string-like fields without surrounding quotes. Useful when the string already contains valid JSON (e.g., a pre-serialized fragment).
+
+```cpp
+struct unquoted_struct {
+   std::string str{};
+
+   struct glaze {
+      using T = unquoted_struct;
+      static constexpr auto value = glz::object("str", glz::unquoted<&T::str>);
+   };
+};
+
+unquoted_struct obj{.str = R"("Hello")"};
+// Output: {"str":"Hello"}   (no extra escaping)
+```
+
+**Global option:** add `bool unquoted = true;` to a custom options struct.
+
+</Accordion>
+
+<Accordion title="cast — serialize as a different type">
+
+`glz::cast` performs a `static_cast` during parse and serialize. Use it to accept a floating-point number into an integer field, or to expose a strong typedef as its underlying type.
+
+```cpp
+struct cast_obj {
+   int integer{};
+};
+
+template <>
+struct glz::meta<cast_obj> {
+   using T = cast_obj;
+   static constexpr auto value = glz::object("integer", glz::cast<&T::integer, double>);
+};
+
+cast_obj obj{};
+glz::read_json(obj, R"({"integer":5.7})");
+// obj.integer == 5  (truncated via static_cast<int>(5.7))
+```
+
+When a cast-backed type is used as a map key, BEVE emits the correct header for the cast target type automatically.
+
+</Accordion>
+
+<Accordion title="custom — custom read/write functions">
+
+Call custom member functions or lambdas for a specific field. The read function receives the decoded value; the write function returns the value to serialize.
+
+```cpp
+struct custom_encoding {
+   uint64_t x{};
+   std::string y{};
+
+   void read_x(const std::string& s) { x = std::stoi(s); }
+   uint64_t write_x() { return x; }
+};
+
+template <>
+struct glz::meta<custom_encoding> {
+   using T = custom_encoding;
+   static constexpr auto value = glz::object(
+      "x", glz::custom<&T::read_x, &T::write_x>,
+      "y", &T::y
+   );
+};
+
+custom_encoding obj{};
+glz::read_json(obj, R"({"x":"3","y":"world"})");
+// obj.x == 3
+
+std::string out;
+glz::write_json(obj, out);
+// out == R"({"x":3,"y":"world"})"
+```
+
+Lambdas work too. For read lambdas the parameter types must be concrete (no `auto`), so Glaze can determine what type to decode:
+
+```cpp
+template <>
+struct glz::meta<custom_buffer_input> {
+   static constexpr auto read_x  = [](custom_buffer_input& s, const std::string& input) { s.str = input; };
+   static constexpr auto write_x = [](auto& s) -> auto& { return s.str; };
+   static constexpr auto value   = glz::object("str", glz::custom<read_x, write_x>);
+};
+```
+
+See also the [Custom Serialization](/advanced/custom-serialization) page for full `from`/`to` specializations.
+
+</Accordion>
+
+<Accordion title="manage — lifecycle hooks">
+
+`glz::manage` calls a post-read function after deserializing the field and a pre-write function before serializing it. Useful for keeping derived state in sync.
+
+```cpp
+struct manage_x {
+   std::vector<int> x{};
+   std::vector<int> y{};  // kept in sync with x
+
+   bool read_x()  { y = x; return true; }
+   bool write_x() { x = y; return true; }
+};
+
+template <>
+struct glz::meta<manage_x> {
+   using T = manage_x;
+   static constexpr auto value = glz::object("x", glz::manage<&T::x, &T::read_x, &T::write_x>);
+};
+
+manage_x obj{};
+glz::read_json(obj, R"({"x":[1,2,3]})");
+// obj.y == {1, 2, 3}
+```
+
+</Accordion>
+
+<Accordion title="read_constraint — validation on read">
+
+Apply a predicate when reading a field. Parsing short-circuits on violation and reports the custom error message.
+
+```cpp
+struct constrained_object {
+   int age{};
+   std::string name{};
+};
+
+template <>
+struct glz::meta<constrained_object> {
+   using T = constrained_object;
+
+   static constexpr auto limit_age  = [](const T&, int age)               { return age >= 0 && age <= 120; };
+   static constexpr auto limit_name = [](const T&, const std::string& n)  { return n.size() <= 8; };
+
+   static constexpr auto value = glz::object(
+      "age",  glz::read_constraint<&T::age,  limit_age,  "Age out of range">,
+      "name", glz::read_constraint<&T::name, limit_name, "Name is too long">
+   );
+};
+```
+
+For cross-field validation after the full object is populated, use `glz::self_constraint` instead:
+
+```cpp
+static constexpr auto combined = [](const T& v) {
+   return v.password == v.confirm_password && v.password.size() >= 12;
+};
+static constexpr auto self_constraint =
+   glz::self_constraint<combined, "Password must be ≥ 12 chars and match confirmation">;
+```
+
+To skip constraint checks when performance matters, add `bool skip_read_constraint = true;` (or `skip_self_constraint`) to a custom options struct.
+
+</Accordion>
+
+<Accordion title="partial_read — read existing fields only">
+
+Reads into existing object elements and exits without consuming the rest of the input. Useful for header inspection before deciding how to decode the remainder of a document.
+
+```cpp
+// Defined in glz::meta like any other wrapper:
+// "header", glz::partial_read<&T::header>
+```
+
+See the Partial Read documentation for details.
+
+</Accordion>
+
+<Accordion title="invoke — call functions from JSON">
+
+Invoke a `std::function`, lambda, or member function with arguments supplied as a JSON array.
+
+```cpp
+struct invoke_struct {
+   int y{};
+   std::function<void(int)> square{};
+   void add_one() { ++y; }
+
+   invoke_struct() { square = [&](int x) { y = x * x; }; }
+};
+
+template <>
+struct glz::meta<invoke_struct> {
+   using T = invoke_struct;
+   static constexpr auto value = glz::object(
+      "square",  glz::invoke<&T::square>,
+      "add_one", glz::invoke<&T::add_one>
+   );
+};
+
+invoke_struct obj{};
+glz::read_json(obj, R"({"square":[5],"add_one":[]})");
+// obj.y == 26   (5*5 + 1)
+```
+
+</Accordion>
+
+<Accordion title="float_format — std::format float formatting (C++23)">
+
+Format floating-point numbers per-field using `std::format` syntax. The format string only affects writing; reading works normally.
+
+```cpp
+struct coordinates {
+   double latitude{37.7749295};
+   double longitude{-122.4194155};
+   float  altitude{10.5f};
+};
+
+template <>
+struct glz::meta<coordinates> {
+   using T = coordinates;
+   static constexpr auto value = glz::object(
+      "lat", glz::float_format<&T::latitude,  "{:.4f}">,
+      "lon", glz::float_format<&T::longitude, "{:.4f}">,
+      "alt", glz::float_format<&T::altitude,  "{:.1f}">
+   );
+};
+// Output: {"lat":37.7749,"lon":-122.4194,"alt":10.5}
+```
+
+Common format specifiers:
+
+| Format | Description | Example output |
+|--------|-------------|----------------|
+| `{:.2f}` | Fixed, 2 decimal places | `3.14` |
+| `{:.0f}` | Fixed, no decimals | `4` |
+| `{:.2e}` | Scientific (lowercase) | `1.23e+06` |
+| `{:.4g}` | General (auto f/e) | `0.0001234` |
+
+</Accordion>
+
+<Accordion title="max_length — limit string/array size on read">
+
+Reject input whose string or array length exceeds a per-field limit. Currently enforced for BEVE format; prevents memory exhaustion from malformed or adversarial input.
+
+```cpp
+struct user_input {
+   std::string username;
+   std::vector<int> scores;
+};
+
+template <>
+struct glz::meta<user_input> {
+   using T = user_input;
+   static constexpr auto value = glz::object(
+      "username", glz::max_length<&T::username, 64>,
+      "scores",   glz::max_length<&T::scores,   100>
+   );
+};
+
+// Reading oversized data returns glz::error_code::invalid_length
+```
+
+</Accordion>
+
+<Accordion title="as_array — struct as positional array">
+
+Serialize a nested struct as a positional JSON array rather than a JSON object. Useful when an upstream service sends compact arrays but your C++ type is a struct.
+
+```cpp
+struct Person_details {
+   std::string_view name;
+   std::string_view surname;
+   std::string_view city;
+};
+
+struct Person {
+   int id{};
+   Person_details person{};
+};
+
+template <>
+struct glz::meta<Person> {
+   using T = Person;
+   static constexpr auto value = glz::object(
+      "id",     &T::id,
+      "person", glz::as_array<&T::person>
+   );
+};
+
+// Input:  {"id":1,"person":["Joe","Doe","London"]}
+// Output: {"id":1,"person":["Joe","Doe","London"]}
+```
+
+</Accordion>
+
+</AccordionGroup>
+
+## Global options vs. wrappers
+
+Many wrappers have a corresponding field you can add to a custom `glz::opts` struct to apply the behavior globally:
+
+```cpp
+struct my_opts : glz::opts {
+   bool quoted_num    = true;   // all numbers as quoted strings
+   bool raw_string    = true;   // skip escape processing everywhere
+   bool bools_as_numbers = true;
+   bool unquoted      = true;
+   bool structs_as_arrays = true;
+};
+
+auto ec = glz::read<my_opts{}>(obj, buffer);
+```
+
+Use per-field wrappers when you need fine-grained control, and global options when the behavior should apply to the entire serialization call.

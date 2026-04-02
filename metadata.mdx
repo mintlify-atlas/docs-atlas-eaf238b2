@@ -1,0 +1,368 @@
+---
+title: "Metadata and glz::meta"
+description: "Customize serialization with glz::meta — rename keys, expose private fields, map different layouts, and more."
+keywords: ["metadata", "glz::meta", "object", "enumerate", "flags", "custom keys", "private fields"]
+---
+
+Most aggregate structs need no metadata at all — Glaze reflects them automatically. You write `glz::meta` when you need to:
+
+- Rename keys or add aliases
+- Serialize private fields
+- Map a C++ layout that differs from the JSON layout
+- Wrap a struct as a scalar value
+- Represent boolean sets as JSON arrays
+- Use non-aggregate types (types with constructors or virtual functions)
+
+When a `glz::meta` specialization exists, it overrides pure reflection entirely for that type.
+
+## External specialization
+
+The canonical way to define metadata is an external template specialization outside the class definition:
+
+```cpp
+struct my_struct {
+    int i = 287;
+    double d = 3.14;
+    std::string hello = "Hello World";
+    std::array<uint64_t, 3> arr = {1, 2, 3};
+    std::map<std::string, int> map{{"one", 1}, {"two", 2}};
+};
+
+template <>
+struct glz::meta<my_struct> {
+    using T = my_struct;
+    static constexpr auto value = glz::object(
+        &T::i,
+        &T::d,
+        &T::hello,
+        &T::arr,
+        &T::map
+    );
+};
+```
+
+Member pointers automatically derive their key name from the non-static member name. The output is identical to pure reflection in this case — the purpose is to give you a place to customize.
+
+## Local `struct glaze` member
+
+You can also place the metadata inside the class itself using a nested `struct glaze`:
+
+```cpp
+struct my_struct {
+    int i = 287;
+    double d = 3.14;
+    std::string hello = "Hello World";
+    std::array<uint64_t, 3> arr = {1, 2, 3};
+    std::map<std::string, int> map{{"one", 1}, {"two", 2}};
+
+    struct glaze {
+        using T = my_struct;
+        static constexpr auto value = glz::object(
+            &T::i,
+            &T::d,
+            &T::hello,
+            &T::arr,
+            &T::map
+        );
+    };
+};
+```
+
+Both forms are equivalent. Use whichever fits your codebase conventions.
+
+## Custom key names
+
+Place a string literal before any member pointer to use a custom JSON key name:
+
+```cpp
+template <>
+struct glz::meta<my_struct> {
+    using T = my_struct;
+    static constexpr auto value = glz::object(
+        "integer", &T::i,
+        "double",  &T::d,
+        "string",  &T::hello,
+        "array",   &T::arr,
+        "my map",  &T::map
+    );
+};
+```
+
+Each string is optional — remove it for individual fields to fall back to the reflected name.
+
+<Note>
+Key names are **required** (not optional) for static `constexpr` member variables, [wrappers](/advanced/wrappers), and lambda functions, because these cannot produce a name by member-pointer introspection.
+</Note>
+
+## Extending pure reflection with `modify`
+
+If you only need to tweak a couple of fields, use `glz::meta<T>::modify` instead of a full `value` override. The untouched members continue to come from pure reflection; only the entries you list are changed or appended.
+
+```cpp
+struct server_status {
+    std::string name;
+    std::string region;
+    uint64_t active_sessions{};
+    std::optional<std::string> maintenance;
+    double cpu_percent{};
+};
+
+template <>
+struct glz::meta<server_status> {
+    static constexpr auto modify = glz::object(
+        "maintenance_alias", [](auto& self) -> auto& { return self.maintenance; },
+        "cpuPercent", &server_status::cpu_percent
+    );
+};
+```
+
+Serializing a `server_status` value produces:
+
+```json
+{
+  "name": "edge-01",
+  "region": "us-east",
+  "active_sessions": 2412,
+  "maintenance": "scheduled",
+  "cpu_percent": 73.5,
+  "maintenance_alias": "scheduled",
+  "cpuPercent": 73.5
+}
+```
+
+The original `name`, `region`, `active_sessions`, `maintenance`, and `cpu_percent` keys still come from pure reflection. Only `maintenance_alias` and `cpuPercent` are layered on top. When you add new members to `server_status` later, they appear automatically.
+
+### Renaming with `modify`
+
+```cpp
+template <>
+struct glz::meta<point> {
+    static constexpr auto modify = glz::object(
+        "real", &point::x,   // rename x -> real
+        "imag", &point::y    // rename y -> imag
+    );
+};
+```
+
+On read, Glaze accepts only the new key names (`real`, `imag`). The original names are not accepted unless you also add explicit aliases.
+
+### When to use `modify` vs. `value`
+
+| Situation | Recommendation |
+|-----------|---------------|
+| Rename a few fields, keep the rest automatic | `modify` |
+| Add derived data or aliases | `modify` |
+| Remove members from output, control ordering | `value` |
+| Fully custom serialized shape | `value` |
+
+## Object mapping with lambdas
+
+When the C++ layout doesn't match the JSON shape, use lambda functions instead of member pointers. The lambda receives the root object and returns a reference to whatever you want serialized under that key:
+
+```cpp
+struct Thing {
+    struct Subclass {
+        int i = 42;
+    } subclass;
+};
+
+template <>
+struct glz::meta<Thing> {
+    static constexpr auto value = glz::object(
+        "i", [](auto&& self) -> auto& { return self.subclass.i; }
+    );
+};
+```
+
+The lambda must return an `auto&` (lvalue reference) so that Glaze can write back to the field during deserialization.
+
+## Value types
+
+Register a struct as a scalar by assigning a single member pointer (or lambda) to `value`:
+
+```cpp
+struct S {
+    int x{};
+};
+
+// The entire struct maps to a single integer in JSON
+template <>
+struct glz::meta<S> {
+    static constexpr auto value = &S::x;
+};
+```
+
+Or with a lambda:
+
+```cpp
+template <>
+struct glz::meta<S> {
+    static constexpr auto value = [](auto& self) -> auto& { return self.x; };
+};
+```
+
+`S` now serializes and deserializes as a bare JSON integer (`42`) rather than an object (`{"x":42}`).
+
+## Private fields
+
+Serialize and deserialize private fields by adding `friend struct glz::meta<T>` to your class and then listing the private members in the external specialization:
+
+```cpp
+class private_fields_t {
+private:
+    double cash = 22.0;
+    std::string currency = "$";
+
+    friend struct glz::meta<private_fields_t>;
+};
+
+template <>
+struct glz::meta<private_fields_t> {
+    using T = private_fields_t;
+    static constexpr auto value = glz::object(&T::cash, &T::currency);
+};
+```
+
+```cpp
+private_fields_t obj{};
+std::string buffer{};
+glz::write_json(obj, buffer);
+// {"cash":22,"currency":"$"}
+```
+
+<Note>
+With C++26 P2996 reflection enabled, Glaze can access private members automatically via `access_context::unchecked()` without a `friend` declaration. See [P2996 Reflection](/reference/p2996-reflection) for details.
+</Note>
+
+## Enum metadata
+
+By default, enums serialize as integers. To serialize as strings, register each enumerator in `glz::meta` using `glz::enumerate`:
+
+```cpp
+enum class Color { Red, Green, Blue };
+
+template <>
+struct glz::meta<Color> {
+    using enum Color;
+    static constexpr auto value = glz::enumerate(Red, Green, Blue);
+};
+```
+
+```cpp
+Color color = Color::Red;
+std::string buffer{};
+glz::write_json(color, buffer);
+// "Red"
+```
+
+For automatic string serialization across all enums without writing per-type metadata, use an enum reflection library such as [magic_enum](https://github.com/Neargye/magic_enum) or [enchantum](https://github.com/ZXShady/enchantum). See [Type Support — Enums](/type-support#enums) for details.
+
+## Boolean flags
+
+Register a struct of booleans as a JSON array of active flag names using `glz::flags`:
+
+```cpp
+struct flags_t {
+    bool x{true};
+    bool y{};
+    bool z{true};
+};
+
+template <>
+struct glz::meta<flags_t> {
+    using T = flags_t;
+    static constexpr auto value = glz::flags("x", &T::x, "y", &T::y, "z", &T::z);
+};
+```
+
+```cpp
+flags_t s{};
+auto json = glz::write_json(s).value_or("error");
+// ["x","z"]
+```
+
+Only the `true` flags appear in the output. Reading sets the matching booleans to `true` and all others to `false`.
+
+## Custom read/write with `glz::custom`
+
+For full control over how a field is read and written, use `glz::custom` to register separate read and write callables:
+
+```cpp
+struct custom_encoding {
+    uint64_t x{};
+    std::string y{};
+    std::array<uint32_t, 3> z{};
+
+    void read_x(const std::string& s) { x = std::stoi(s); }
+    uint64_t write_x() { return x; }
+
+    void read_y(const std::string& s) { y = "hello" + s; }
+
+    auto& write_z() { z[0] = 5; return z; }
+};
+
+template <>
+struct glz::meta<custom_encoding> {
+    using T = custom_encoding;
+    static constexpr auto value = glz::object(
+        "x", glz::custom<&T::read_x, &T::write_x>,
+        "y", glz::custom<&T::read_y, &T::y>,
+        "z", glz::custom<&T::z, &T::write_z>
+    );
+};
+```
+
+With constexpr lambdas:
+
+```cpp
+template <>
+struct glz::meta<custom_buffer_input> {
+    static constexpr auto read_x  = [](custom_buffer_input& s, const std::string& input) {
+        s.str = input;
+    };
+    static constexpr auto write_x = [](auto& s) -> auto& { return s.str; };
+    static constexpr auto value = glz::object("str", glz::custom<read_x, write_x>);
+};
+```
+
+Read lambdas can optionally accept a `glz::context&` as their final argument to report errors back into Glaze's error system:
+
+```cpp
+template <>
+struct glz::meta<age_custom_error_obj> {
+    using T = age_custom_error_obj;
+    static constexpr auto read_x = [](T& s, int age, glz::context& ctx) {
+        if (age < 21) {
+            ctx.error = glz::error_code::constraint_violated;
+            ctx.custom_error_message = "age too young";
+        } else {
+            s.age = age;
+        }
+    };
+    static constexpr auto value = glz::object("age", glz::custom<read_x, &T::age>);
+};
+```
+
+This produces a formatted error message like:
+```
+1:10: constraint_violated
+   {"age":18}
+             ^ age too young
+```
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Reflection" icon="scan" href="/reflection">
+    How pure compile-time reflection works for aggregate structs.
+  </Card>
+  <Card title="Error Handling" icon="triangle-alert" href="/error-handling">
+    How glz::context and custom_error_message integrate with error reporting.
+  </Card>
+  <Card title="Type Support" icon="layers" href="/type-support">
+    Enum, variant, and nullable type behavior.
+  </Card>
+  <Card title="Compile-Time Options" icon="sliders" href="/options">
+    Control parsing and output behavior globally or per call.
+  </Card>
+</CardGroup>

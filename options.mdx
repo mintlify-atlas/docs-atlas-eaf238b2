@@ -1,0 +1,291 @@
+---
+title: "Compile-Time Options"
+description: "Customize Glaze's read and write behavior at compile time using glz::opts and custom option structs."
+keywords: ["opts", "options", "compile-time", "glz::opts", "format", "prettify", "error_on_unknown_keys"]
+---
+
+Glaze's serialization behavior is controlled by compile-time options defined in `glz::opts`. You pass an options value as a template argument to `glz::read` and `glz::write`, so the compiler can optimize away any code paths that are disabled.
+
+## The `glz::read` / `glz::write` interface
+
+Every format-specific helper (such as `glz::read_json` or `glz::write_json`) is a convenience wrapper around the generic template interface:
+
+```cpp
+glz::read<glz::opts{.format = glz::JSON}>(obj, buffer);
+glz::write<glz::opts{.format = glz::JSON}>(obj, buffer);
+```
+
+Switching formats is as simple as changing the `.format` field:
+
+```cpp
+// Read from BEVE binary
+glz::read<glz::opts{.format = glz::BEVE}>(obj, buffer);
+
+// Write pretty-printed JSON
+glz::write<glz::opts{.prettify = true}>(obj, buffer);
+
+// Turn off error on unknown keys
+auto ec = glz::read<glz::opts{.error_on_unknown_keys = false}>(obj, buffer);
+```
+
+## Core options (`glz::opts`)
+
+These options are always available on `glz::opts`.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `uint32_t format` | `JSON` | Format selector: `glz::JSON`, `glz::BEVE`, `glz::CSV`, `glz::TOML`, `glz::NDJSON`, etc. |
+| `bool null_terminated` | `true` | Assume input buffer is null-terminated (enables optimizations). Set to `false` for non-null-terminated spans. |
+| `bool comments` | `false` | Enable JSONC-style `//` and `/* */` comment parsing. |
+| `bool error_on_unknown_keys` | `true` | Fail when the JSON contains a key not present in the C++ struct. |
+| `bool skip_null_members` | `true` | Omit null members from JSON output (`std::optional`, smart pointers, etc.). |
+| `bool prettify` | `false` | Write formatted JSON with indentation and newlines. |
+| `bool minified` | `false` | Require minified input (skips all whitespace checks for faster parsing). |
+| `bool error_on_missing_keys` | `false` | Fail if required non-nullable keys are absent from the input. |
+| `bool partial_read` | `false` | Stop parsing after reading the deepest structural object (useful for headers). |
+
+## Inheritable options
+
+These options are **not** in `glz::opts` by default. Add them to a custom options struct (inheriting from `glz::opts`) to use them. Glaze detects their presence at compile time using `requires` expressions, so there is zero binary overhead for options you don't include.
+
+<AccordionGroup>
+  <Accordion title="String and number handling">
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `bool quoted_num` | `false` | Treat numbers as quoted strings (`"123"` instead of `123`). |
+| `bool string_as_number` | `false` | Treat string-like types as unquoted numbers. |
+| `bool unquoted` | `false` | Write string-like values without surrounding quotes. |
+| `bool raw_string` | `false` | Skip escape sequence encoding/decoding for strings. |
+| `bool bools_as_numbers` | `false` | Read/write booleans as `1` and `0`. |
+| `float_precision float_max_write_precision` | `full` | Limit float write precision: `full`, `float32`, `float64`, `float128`. |
+| `static constexpr std::string_view float_format` | (none) | Format floats using a `std::format` specifier (e.g., `"{:.2f}"`). |
+
+  </Accordion>
+  <Accordion title="Validation">
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `bool validate_skipped` | `false` | Perform full JSON validation on skipped values. |
+| `bool validate_trailing_whitespace` | `false` | Validate whitespace after the parsed value. |
+| `bool error_on_missing_array_elements` | `false` | Require all tuple/array elements to be present in JSON. |
+| `bool error_on_const_read` | `false` | Error when attempting to read into a `const` value. |
+| `bool skip_read_constraint` | `false` | Skip `read_constraint` validation during parsing. |
+| `bool skip_self_constraint` | `false` | Skip `self_constraint` validation during parsing. |
+
+  </Accordion>
+  <Accordion title="Output formatting">
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `char indentation_char` | `' '` | Character used for prettified indentation. |
+| `uint8_t indentation_width` | `3` | Number of indentation characters per level. |
+| `bool new_lines_in_arrays` | `true` | Whether prettified arrays place each element on its own line. |
+| `bool escape_control_characters` | `false` | Escape control characters (0x00–0x1F) as `\uXXXX` sequences. |
+
+  </Accordion>
+  <Accordion title="Container and type behavior">
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `bool structs_as_arrays` | `false` | Serialize/deserialize structs as JSON arrays (no keys). |
+| `bool append_arrays` | `false` | Append to arrays instead of replacing their contents. |
+| `bool shrink_to_fit` | `false` | Call `shrink_to_fit()` on dynamic containers after reading. |
+| `bool concatenate` | `true` | Concatenate ranges of `std::pair` into a single JSON object. |
+| `bool write_type_info` | `true` | Include type info for meta objects in variants. |
+| `bool allow_conversions` | `true` | Allow implicit type conversions in BEVE (e.g., `double` → `float`). |
+| `bool skip_null_members_on_read` | `false` | Skip null input values and preserve the existing field value. |
+
+  </Accordion>
+  <Accordion title="Security and memory">
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `size_t max_string_length` | `0` | Maximum allowed string length when reading (0 = no limit). |
+| `size_t max_array_size` | `0` | Maximum allowed array size when reading (0 = no limit). |
+| `size_t max_map_size` | `0` | Maximum allowed map size when reading (0 = no limit). |
+| `bool allocate_raw_pointers` | `false` | Allow Glaze to allocate memory for null raw pointers via `new`. |
+
+  </Accordion>
+  <Accordion title="Performance and binary size">
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `bool linear_search` | `false` | Use linear key search instead of compile-time hash tables (reduces binary size ~40–50%). |
+| `bool assume_sufficient_buffer` | `false` | Skip bounds checking for fixed-size write buffers. |
+| `optimization_level optimization_level` | `normal` | Controls speed vs binary size tradeoff (`normal` or `size`). |
+| `bool hide_non_invocable` | `true` | Hide non-invocable members from `cli_menu`. |
+| `bool write_function_pointers` | `false` | Serialize function pointers as their type name. |
+
+  </Accordion>
+</AccordionGroup>
+
+## Creating custom option structs
+
+Inherit from `glz::opts` and add the inheritable options you need. All other fields keep their defaults:
+
+```cpp
+struct my_opts : glz::opts {
+    bool validate_trailing_whitespace = true;
+    bool escape_control_characters = true;
+};
+
+constexpr my_opts opts{};
+auto ec = glz::read<opts>(obj, buffer);
+```
+
+You can also set base `glz::opts` fields inline using designated initializers:
+
+```cpp
+struct my_write_opts : glz::opts {
+    bool escape_control_characters = true;
+};
+
+glz::write<my_write_opts{.prettify = true, .escape_control_characters = true}>(obj, buffer);
+```
+
+### How detection works
+
+Glaze uses `consteval` functions with `requires` to check for option presence:
+
+```cpp
+consteval bool check_validate_trailing_whitespace(auto&& Opts) {
+    if constexpr (requires { Opts.validate_trailing_whitespace; }) {
+        return Opts.validate_trailing_whitespace;
+    } else {
+        return false;  // default when option is not present
+    }
+}
+```
+
+This means **there is zero binary cost** for options you don't include in your options struct.
+
+## Common usage patterns
+
+<Tabs>
+  <Tab title="Pretty-print JSON">
+```cpp
+std::string buffer{};
+glz::write<glz::opts{.prettify = true}>(obj, buffer);
+```
+  </Tab>
+  <Tab title="Ignore unknown keys">
+```cpp
+auto ec = glz::read<glz::opts{.error_on_unknown_keys = false}>(obj, buffer);
+```
+  </Tab>
+  <Tab title="Switch to BEVE binary">
+```cpp
+std::vector<std::byte> buf{};
+glz::write<glz::opts{.format = glz::BEVE}>(obj, buf);
+
+auto ec = glz::read<glz::opts{.format = glz::BEVE}>(obj, buf);
+```
+  </Tab>
+  <Tab title="Require all keys present">
+```cpp
+auto ec = glz::read<glz::opts{.error_on_missing_keys = true}>(obj, buffer);
+```
+  </Tab>
+  <Tab title="Append to existing arrays">
+```cpp
+struct my_opts : glz::opts {
+    bool append_arrays = true;
+};
+auto ec = glz::read<my_opts{}>(obj, buffer);
+```
+  </Tab>
+</Tabs>
+
+## Format switching
+
+The `.format` field selects the serialization format. Available built-in values:
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `glz::JSON` | 10 | JSON (RFC 8259) |
+| `glz::BEVE` | 1 | Binary Efficient Versatile Encoding |
+| `glz::CSV` | 10000 | Comma Separated Values |
+| `glz::TOML` | 400 | Tom's Obvious Minimal Language |
+| `glz::NDJSON` | 100 | Newline Delimited JSON |
+
+Using the generic interface lets you switch formats by changing one field:
+
+```cpp
+// These are equivalent:
+glz::write_json(obj, buffer);
+glz::write<glz::opts{.format = glz::JSON}>(obj, buffer);
+```
+
+## Size optimization with `glz::opts_size`
+
+For embedded systems or situations where binary size matters more than peak performance, use `glz::opts_size`:
+
+```cpp
+auto json = glz::write<glz::opts_size{}>(obj).value_or("error");
+auto ec   = glz::read<glz::opts_size{}>(obj, buffer);
+```
+
+`opts_size` sets `optimization_level = size`, which uses minimal integer lookup tables, `std::to_chars` for floats, and linear key search — reducing binary size significantly:
+
+| Level | Preset | Description |
+|-------|--------|-------------|
+| `normal` | default | Maximum performance (~278 KB lookup tables) |
+| `size` | `opts_size` | Minimal binary (~400 B integer tables, linear search) |
+
+## Indentation and float formatting
+
+These inheritable options let you control prettified output style:
+
+```cpp
+// Use tabs for indentation
+struct tab_opts : glz::opts {
+    char    indentation_char  = '\t';
+    uint8_t indentation_width = 1;
+};
+glz::write<tab_opts{.prettify = true}>(obj, buffer);
+
+// Fixed-point floats with 2 decimal places
+struct fixed_opts : glz::opts {
+    static constexpr std::string_view float_format = "{:.2f}";
+};
+glz::write<fixed_opts{}>(obj, buffer);
+// Numbers like 3.14159 become "3.14"
+```
+
+## Security limits
+
+Protect against memory-bomb attacks when parsing binary formats from untrusted sources:
+
+```cpp
+struct secure_opts : glz::opts {
+    uint32_t format         = glz::BEVE;
+    size_t   max_string_length = 1024;     // max 1 KB per string
+    size_t   max_array_size    = 10000;    // max 10,000 elements
+};
+
+std::vector<std::string> data;
+auto ec = glz::read<secure_opts{}>(data, buffer);
+if (ec.ec == glz::error_code::invalid_length) {
+    // A string or array exceeded the configured limit
+}
+```
+
+For dynamic limits (e.g., based on user tier), inherit from `glz::context` instead. See [Error Handling](/error-handling) for details.
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Error Handling" icon="triangle-alert" href="/error-handling">
+    How error codes, glz::expected, and format_error work together.
+  </Card>
+  <Card title="Reflection" icon="scan" href="/reflection">
+    Pure compile-time reflection for aggregate structs.
+  </Card>
+  <Card title="Type Support" icon="layers" href="/type-support">
+    STL types, enums, variants, and nullable types.
+  </Card>
+  <Card title="Metadata and glz::meta" icon="tag" href="/metadata">
+    Customize key names, private fields, and object mapping.
+  </Card>
+</CardGroup>

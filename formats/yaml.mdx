@@ -1,0 +1,228 @@
+---
+title: "YAML"
+description: "YAML serialization"
+---
+
+```cpp
+#include "glaze/yaml.hpp"
+```
+
+<Note>
+YAML support requires a separate include. It is **not** included in `glaze/glaze.hpp`.
+</Note>
+
+Glaze provides a YAML 1.2 reader and writer. The same compile-time reflection metadata used for JSON works for YAML — no additional boilerplate required.
+
+## Basic read/write
+
+```cpp
+struct retry_policy {
+    int attempts = 5;
+    int backoff_ms = 250;
+};
+
+template <>
+struct glz::meta<retry_policy> {
+    using T = retry_policy;
+    static constexpr auto value = object(&T::attempts, &T::backoff_ms);
+};
+
+struct app_config {
+    std::string host = "127.0.0.1";
+    int port = 8080;
+    retry_policy retry{};
+    std::vector<std::string> features{"metrics"};
+};
+
+template <>
+struct glz::meta<app_config> {
+    using T = app_config;
+    static constexpr auto value = object(&T::host, &T::port, &T::retry, &T::features);
+};
+
+app_config cfg{};
+std::string yaml{};
+auto write_error = glz::write_yaml(cfg, yaml);
+if (write_error) {
+    const auto message = glz::format_error(write_error, yaml);
+}
+
+app_config loaded{};
+auto read_error = glz::read_yaml(loaded, yaml);
+if (read_error) {
+    const auto message = glz::format_error(read_error, yaml);
+}
+```
+
+The `app_config` struct above produces:
+
+```yaml
+host: "127.0.0.1"
+port: 8080
+retry:
+  attempts: 5
+  backoff_ms: 250
+features:
+  - metrics
+```
+
+## Input styles
+
+Glaze reads both block style and flow style:
+
+<Tabs>
+  <Tab title="Block style">
+    ```yaml
+    host: localhost
+    port: 9000
+    retry:
+      attempts: 6
+      backoff_ms: 500
+    features:
+      - metrics
+      - debug
+    ```
+  </Tab>
+  <Tab title="Flow style">
+    ```yaml
+    host: localhost
+    port: 9000
+    retry: {attempts: 6, backoff_ms: 500}
+    features: [metrics, debug]
+    ```
+  </Tab>
+</Tabs>
+
+## File I/O
+
+```cpp
+std::string buffer{};
+glz::write_file_yaml(cfg, "config.yaml");
+
+app_config loaded{};
+glz::read_file_yaml(loaded, "config.yaml");
+```
+
+## YAML options
+
+The `glz::yaml::yaml_opts` struct exposes YAML-specific options:
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `error_on_unknown_keys` | `true` | Error on unknown YAML keys |
+| `skip_null_members` | `true` | Skip null values when writing |
+| `indent_width` | `2` | Spaces per indent level |
+| `flow_style` | `false` | Use flow style (compact) output |
+
+```cpp
+// Write in compact flow style
+auto ec = glz::write<glz::yaml::yaml_opts{.flow_style = true}>(cfg, yaml);
+// {host: "127.0.0.1", port: 8080, retry: {attempts: 5, backoff_ms: 250}, features: [metrics]}
+```
+
+## Scalar types
+
+YAML supports a rich set of scalar representations:
+
+```yaml
+# Strings
+name: hello world           # Plain scalar
+message: "Hello\nWorld"     # Double-quoted with escape sequences
+path: 'C:\Users\name'       # Single-quoted (literal)
+description: |              # Literal block (preserves newlines)
+  Line 1.
+  Line 2.
+
+# Numbers
+integer: 42
+float: 3.14
+hex: 0x1A
+octal: 0o755
+binary: 0b1010
+infinity: .inf
+not_a_number: .nan
+
+# Booleans (YAML 1.2 Core Schema)
+enabled: true
+disabled: false
+
+# Null
+value: null
+also_null: ~
+```
+
+## Anchors and aliases
+
+Glaze supports YAML anchors (`&name`) and aliases (`*name`):
+
+```cpp
+std::string yaml = R"(
+anchor: &val 42
+alias: *val)";
+
+std::map<std::string, int> obj{};
+auto ec = glz::read_yaml(obj, yaml);
+// obj["anchor"] == 42, obj["alias"] == 42
+```
+
+Flow-style collection anchors are fully supported:
+
+```cpp
+std::string yaml = R"(
+items: &s [10, 20, 30]
+copy: *s)";
+
+std::map<std::string, std::vector<int>> obj{};
+auto ec = glz::read_yaml(obj, yaml);
+// obj["items"] == {10, 20, 30}, obj["copy"] == {10, 20, 30}
+```
+
+<Note>
+Merge keys (`<<: *alias`) and anchors on block-style collections are not yet supported.
+</Note>
+
+## Tag validation
+
+Glaze validates YAML Core Schema tags against the target C++ type:
+
+```yaml
+name: !!str "Alice"    # valid for std::string
+count: !!int 42        # valid for integer types
+rate: !!float 3.14     # valid for float/double
+enabled: !!bool true   # valid for bool
+items: !!seq [1, 2, 3] # valid for std::vector / std::array
+```
+
+A tag mismatch produces `glz::error_code::syntax_error` at parse time.
+
+## Generic API
+
+Use `glz::opts` with `.format = glz::YAML` for access to all options:
+
+```cpp
+app_config cfg{};
+auto ec = glz::read<glz::opts{.format = glz::YAML}>(cfg, yaml_text);
+
+std::string yaml{};
+auto write_ec = glz::write<glz::opts{.format = glz::YAML}>(cfg, yaml);
+```
+
+## Supported types
+
+All types that work with `glz::read_json`/`glz::write_json` also work with YAML:
+
+- Arithmetic types (integers, floating-point)
+- `std::string`, `std::string_view`
+- `std::vector`, `std::array`, `std::deque`, `std::list`
+- `std::map`, `std::unordered_map`
+- `std::optional`, `std::unique_ptr`, `std::shared_ptr`
+- `std::variant`, `std::tuple`
+- User-defined types with `glz::meta` or pure aggregate reflection
+- Enums (as integers or strings with `glz::meta`)
+
+## Limitations
+
+- Multi-document streams are not supported (only single documents).
+- Complex (non-scalar) mapping keys are not supported.
+- Merge keys (`<<: *alias`) are not yet supported.
+- Tab characters for indentation produce a `syntax_error` — always use spaces.

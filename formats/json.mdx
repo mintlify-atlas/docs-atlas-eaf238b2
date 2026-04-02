@@ -1,0 +1,317 @@
+---
+title: "JSON"
+description: "JSON serialization with Glaze"
+---
+
+```cpp
+#include "glaze/json.hpp"
+```
+
+## Basic read/write
+
+Glaze automatically reflects your structs — no macros or manual registration required.
+
+<Tabs>
+  <Tab title="Two-argument style">
+    ```cpp
+    struct my_struct {
+        int i = 287;
+        double d = 3.14;
+        std::string hello = "Hello World";
+        std::array<uint64_t, 3> arr = {1, 2, 3};
+    };
+
+    my_struct s{};
+
+    // Write
+    std::string buffer{};
+    auto ec = glz::write_json(s, buffer);
+    if (!ec) {
+        // buffer contains the JSON string
+    }
+
+    // Read
+    std::string json_data = R"({"i":42,"d":1.5,"hello":"Hi","arr":[4,5,6]})";
+    ec = glz::read_json(s, json_data);
+    if (!ec) {
+        // s is now populated from json_data
+    }
+    ```
+  </Tab>
+  <Tab title="glz::expected style">
+    ```cpp
+    struct my_struct {
+        int i = 287;
+        double d = 3.14;
+        std::string hello = "Hello World";
+        std::array<uint64_t, 3> arr = {1, 2, 3};
+    };
+
+    // Write — returns std::expected<std::string, glz::error_ctx>
+    std::string json = glz::write_json(my_struct{}).value_or("error");
+
+    // Read — returns std::expected<T, glz::error_ctx>
+    auto result = glz::read_json<my_struct>(json);
+    if (result) {
+        const my_struct& s = result.value();
+    }
+    ```
+  </Tab>
+</Tabs>
+
+**Partial updates**: `read_json` only updates fields present in the JSON. Fields absent from the input retain their existing values.
+
+```cpp
+my_struct s{.i = 100, .d = 9.9};
+glz::read_json(s, R"({"i": 42})");
+// s.i is now 42, s.d is still 9.9
+```
+
+## File I/O
+
+```cpp
+my_struct s{};
+
+// Read from file
+auto ec = glz::read_file_json(s, "./obj.json", std::string{});
+if (!ec) {
+    // s populated from file
+}
+
+// Write to file
+ec = glz::write_file_json(s, "./obj.json", std::string{});
+if (!ec) {
+    // file written
+}
+```
+
+## Streaming
+
+Use `glz::basic_ostream_buffer` and `glz::basic_istream_buffer` to read and write large files with bounded memory. The concrete stream type (e.g., `std::ofstream`) enables compiler devirtualization.
+
+```cpp
+#include "glaze/core/ostream_buffer.hpp"
+#include "glaze/core/istream_buffer.hpp"
+
+my_struct s{};
+
+// Write to file stream
+std::ofstream out_file("output.json");
+glz::basic_ostream_buffer<std::ofstream> out_buf(out_file);
+auto ec = glz::write_json(s, out_buf);
+
+// Read from file stream (buffer refills automatically)
+std::ifstream in_file("input.json");
+glz::basic_istream_buffer<std::ifstream> in_buf(in_file);
+ec = glz::read_json(s, in_buf);
+```
+
+For a polymorphic `std::ostream`/`std::istream`, use the alias `glz::ostream_buffer<>` / `glz::istream_buffer<>`.
+
+## JSONC (comments)
+
+Read JSON files that contain `//` or `/* */` comments:
+
+```cpp
+std::string jsonc = R"({
+    "name": "John", // Person's name
+    /* Multi-line comment
+       about age */
+    "age": 30
+})";
+
+my_struct s{};
+auto ec = glz::read_jsonc(s, jsonc);
+// Or equivalently:
+// auto ec = glz::read<glz::opts{.comments = true}>(s, jsonc);
+```
+
+## NDJSON
+
+Newline-delimited JSON for streaming arrays of records.
+
+```cpp
+#include "glaze/json/ndjson.hpp"
+
+std::vector<my_struct> records = { /* ... */ };
+std::string buffer{};
+
+// Write NDJSON
+auto ec = glz::write_ndjson(records, buffer);
+
+// Read NDJSON
+std::vector<my_struct> out{};
+ec = glz::read_ndjson(out, buffer);
+```
+
+## Prettify and minify
+
+```cpp
+my_struct s{};
+
+// Write prettified JSON directly
+std::string buffer{};
+auto ec = glz::write<glz::opts{.prettify = true}>(s, buffer);
+
+// Prettify existing JSON text
+std::string minified = R"({"name":"John","age":30})";
+std::string pretty = glz::prettify_json(minified);
+// Result:
+// {
+//    "name": "John",
+//    "age": 30
+// }
+
+// Minify existing JSON text
+std::string minified_again = glz::minify_json(pretty);
+```
+
+<Tip>
+JSON output is minified by default. Use `glz::opts{.prettify = true}` only when human-readable output is needed.
+</Tip>
+
+## Generic JSON
+
+Use `glz::generic` when the structure is not known at compile time. All numbers are stored as `double`; use `glz::generic_i64` or `glz::generic_u64` when large integer precision matters.
+
+```cpp
+glz::generic json{};
+std::string buffer = R"([5,"Hello World",{"pi":3.14}])";
+glz::read_json(json, buffer);
+
+assert(json[0].get<double>() == 5.0);
+assert(json[1].get<std::string>() == "Hello World");
+assert(json[2]["pi"].get<double>() == 3.14);
+assert(json[2]["pi"].as<int>() == 3);
+```
+
+Build a `glz::generic` value directly and serialize it:
+
+```cpp
+glz::generic json = {
+    {"pi", 3.141},
+    {"happy", true},
+    {"name", "Stephen"},
+    {"nothing", nullptr},
+    {"answer", {{"everything", 42.0}}},
+    {"list", {1.0, 0.0, 2.0}}
+};
+std::string out{};
+glz::write_json(json, out);
+```
+
+## Lazy JSON
+
+`glz::lazy_json` does zero upfront work — it stores a pointer to the buffer and only parses what you access. Ideal for extracting a few fields from large documents.
+
+```cpp
+std::string json = R"({"name":"John","age":30,"active":true,"balance":12345.67})";
+auto result = glz::lazy_json(json);
+if (result) {
+    auto& doc = *result;
+
+    // Only parses what you access
+    auto name    = doc["name"].get<std::string_view>();
+    auto age     = doc["age"].get<int64_t>();
+    auto active  = doc["active"].get<bool>();
+    auto balance = doc["balance"].get<double>();
+}
+```
+
+<Tip>
+Access keys in document order for best performance — the parser continues from where it left off rather than re-scanning from the start.
+</Tip>
+
+## Inline object building
+
+### glz::obj and glz::arr
+
+Stack-allocated, compile-time object and array builders. No heap allocations, type-safe, supports references to existing variables.
+
+```cpp
+// Object
+auto obj = glz::obj{"name", "Alice", "age", 30, "active", true};
+std::string buffer{};
+auto ec = glz::write_json(obj, buffer);
+// {"name":"Alice","age":30,"active":true}
+
+// Array
+auto arr = glz::arr{1, 2, 3, 4, 5};
+ec = glz::write_json(arr, buffer);
+// [1,2,3,4,5]
+
+// Nested
+auto nested = glz::obj{
+    "user",   glz::obj{"id", 123, "name", "Bob"},
+    "scores", glz::arr{95, 87, 92}
+};
+```
+
+### glz::merge
+
+Combine multiple JSON objects into one:
+
+```cpp
+glz::obj metadata{"version", "1.0", "author", "John"};
+glz::obj settings{"debug", true, "timeout", 5000};
+auto merged = glz::merge{metadata, settings};
+// {"version":"1.0","author":"John","debug":true,"timeout":5000}
+```
+
+When keys collide, the last value wins.
+
+## Error handling
+
+```cpp
+std::string invalid_json = R"({"name":"John", "age":})";
+
+my_struct s{};
+auto ec = glz::read_json(s, invalid_json);
+if (ec) {
+    std::string msg = glz::format_error(ec, invalid_json);
+    // msg shows the error and its position in the input
+}
+```
+
+On success, `ec.count` contains the number of bytes consumed. On error, `ec.count` is the byte offset where parsing failed.
+
+## JSON conformance
+
+<Note>
+Glaze is fully RFC 8259 compliant with UTF-8 validation. Two options are relaxed by default for performance:
+
+- `validate_skipped = false` — skipped values are not fully validated (does not affect the resulting C++ objects)
+- `validate_trailing_whitespace = false` — parsing stops after the target value
+
+Enable strict mode when needed:
+
+```cpp
+struct strict_opts : glz::opts {
+    bool validate_skipped = true;
+    bool validate_trailing_whitespace = true;
+};
+
+auto ec = glz::read<strict_opts>(s, json_data);
+```
+</Note>
+
+## Performance
+
+Glaze is one of the fastest JSON libraries available. Benchmarks against a representative dataset:
+
+| Library | Roundtrip (s) | Write (MB/s) | Read (MB/s) |
+|---------|--------------|-------------|------------|
+| **Glaze** | **1.01** | **1396** | **1200** |
+| simdjson (on demand) | N/A | N/A | 1163 |
+| yyjson | 1.22 | 1023 | 1106 |
+| reflect-cpp | 3.15 | 488 | 365 |
+| daw_json_link | 3.29 | 334 | 479 |
+| RapidJSON | 3.76 | 289 | 416 |
+| Boost.JSON | 5.38 | 198 | 308 |
+| nlohmann | 15.44 | 86 | 81 |
+
+[Full benchmark source](https://github.com/stephenberry/json_performance)
+
+<Note>
+simdjson and yyjson experience significant performance losses when keys are not in the expected sequence, or when keys are missing. Glaze maintains consistent performance regardless of key order.
+</Note>

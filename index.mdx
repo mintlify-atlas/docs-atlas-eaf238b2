@@ -1,97 +1,134 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Glaze — Extremely Fast C++ Serialization"
+description: "A header-only C++23 library for JSON, BEVE, CBOR, CSV, MessagePack, TOML, and YAML with compile-time reflection and 1200+ MB/s read performance."
 ---
 
-## Setting up
+Glaze is one of the fastest JSON libraries in the world. It reads and writes directly from object memory with pure compile-time reflection — no macros, no code generation, no metadata required for most types.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Installation" icon="download" href="/installation">
+    Add Glaze to your project via CMake FetchContent, Conan, or build2.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Quick Start" icon="rocket" href="/quickstart">
+    Write and read your first JSON in under five minutes.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Reflection" icon="magnifying-glass" href="/reflection">
+    Understand how Glaze automatically reflects your C++ structs.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="All Formats" icon="file-code" href="/formats/json">
+    JSON, BEVE, CBOR, CSV, MessagePack, TOML, YAML, and more.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Why Glaze?
 
-Everything you need to create world-class documentation.
+Glaze combines extreme performance with a clean, modern C++ API. Your structs serialize automatically — just include a header.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+```cpp
+#include "glaze/json.hpp"
 
-## Need inspiration?
+struct my_struct {
+    int i = 287;
+    double d = 3.14;
+    std::string hello = "Hello World";
+    std::array<uint64_t, 3> arr = {1, 2, 3};
+};
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+// Write JSON
+my_struct s{};
+std::string buffer = glz::write_json(s).value_or("error");
+// {"i":287,"d":3.14,"hello":"Hello World","arr":[1,2,3]}
+
+// Read JSON
+auto result = glz::read_json<my_struct>(buffer);
+if (result) {
+    my_struct obj = result.value();
+}
+```
+
+## Performance
+
+Glaze outperforms every comparable library in roundtrip benchmarks:
+
+| Library | Roundtrip (s) | Write (MB/s) | Read (MB/s) |
+|---------|--------------|--------------|-------------|
+| **Glaze** | **1.01** | **1396** | **1200** |
+| simdjson (on demand) | N/A | N/A | 1163 |
+| yyjson | 1.22 | 1023 | 1106 |
+| reflect-cpp | 3.15 | 488 | 365 |
+| RapidJSON | 3.76 | 289 | 416 |
+| nlohmann | 15.44 | 86 | 81 |
+
+## Key Features
+
+<CardGroup cols={2}>
+  <Card title="Compile-Time Reflection" icon="wand-magic-sparkles" href="/reflection">
+    Zero-overhead reflection for aggregate structs. No macros, no boilerplate.
+  </Card>
+  <Card title="Multi-Format Support" icon="layer-group" href="/formats/json">
+    JSON, BEVE, CBOR, CSV, MessagePack, TOML, YAML, EETF, and Stencil.
+  </Card>
+  <Card title="No Exceptions / No RTTI" icon="shield-halved" href="/error-handling">
+    Fully compatible with `-fno-exceptions` and `-fno-rtti` builds.
+  </Card>
+  <Card title="JSON Schema Generation" icon="sitemap" href="/advanced/json-schema">
+    Auto-generate JSON Schema from your C++ types at compile time.
+  </Card>
+  <Card title="JSON-RPC 2.0" icon="network-wired" href="/advanced/json-rpc">
+    Type-safe RPC built on Glaze's reflection system.
+  </Card>
+  <Card title="HTTP Networking" icon="globe" href="/advanced/networking">
+    REST server/client, WebSocket support via ASIO integration.
+  </Card>
+</CardGroup>
+
+## Getting Started
+
+<Steps>
+  <Step title="Install Glaze">
+    Add Glaze to your `CMakeLists.txt` using FetchContent — it's header-only with no external dependencies for core serialization.
+    ```cmake
+    include(FetchContent)
+    FetchContent_Declare(
+      glaze
+      GIT_REPOSITORY https://github.com/stephenberry/glaze.git
+      GIT_TAG main
+      GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(glaze)
+    target_link_libraries(${PROJECT_NAME} PRIVATE glaze::glaze)
+    ```
+  </Step>
+  <Step title="Include a format header">
+    Include the format you need — each format has a single convenience header.
+    ```cpp
+    #include "glaze/json.hpp"   // JSON
+    #include "glaze/beve.hpp"   // BEVE binary
+    #include "glaze/toml.hpp"   // TOML
+    ```
+  </Step>
+  <Step title="Serialize your types">
+    Define a struct and call `glz::write_json` / `glz::read_json`. Reflection is automatic.
+    ```cpp
+    struct Config {
+        std::string host = "localhost";
+        int port = 8080;
+        bool debug = false;
+    };
+
+    Config cfg{};
+    auto json = glz::write_json(cfg).value_or("error");
+    // {"host":"localhost","port":8080,"debug":false}
+    ```
+  </Step>
+  <Step title="Handle errors">
+    Use `glz::expected` return values or `glz::format_error` for descriptive diagnostics.
+    ```cpp
+    auto ec = glz::read_json(cfg, json_string);
+    if (ec) {
+        std::string msg = glz::format_error(ec, json_string);
+        // "1:17: expected_comma\n   {"key":"value"x}\n                  ^"
+    }
+    ```
+  </Step>
+</Steps>

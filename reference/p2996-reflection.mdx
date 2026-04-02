@@ -1,0 +1,284 @@
+---
+title: "C++26 P2996 Reflection"
+description: "Using C++26 P2996 reflection with Glaze"
+---
+
+Glaze supports [P2996 "Reflection for C++26"](https://wg21.link/P2996) as an alternative reflection backend. When enabled, P2996 replaces the traditional `__PRETTY_FUNCTION__` parsing and structured binding tricks with proper compile-time reflection primitives.
+
+P2996 was voted into C++26 in June 2025. The entire Glaze API remains unchanged — JSON, BEVE, CSV, and all other formats work exactly as before.
+
+<Warning>
+P2996 reflection requires an **experimental compiler** that is not yet part of any stable toolchain release. Use this feature only if you are comfortable with pre-release or fork compilers. Production builds should continue to use standard C++23 compilers until C++26 support is widely available.
+</Warning>
+
+## What P2996 enables
+
+Traditional compile-time reflection in Glaze uses structured bindings and `__PRETTY_FUNCTION__` parsing. This approach has hard limits. P2996 removes them:
+
+| Feature | Traditional reflection | P2996 reflection |
+|---------|------------------------|------------------|
+| Max struct members | 128 | Unlimited |
+| Non-aggregate types | Not supported | Full support |
+| Inheritance | Requires explicit `glz::meta` | Automatic via `nonstatic_data_members_of` |
+| Member name extraction | `__PRETTY_FUNCTION__` parsing | `std::meta::identifier_of` |
+| Member count | Structured binding probe | `nonstatic_data_members_of().size()` |
+| Private member access | Limited | Full via `access_context::unchecked()` |
+| Compile-time safety | Compiler-specific hacks | Standardized `std::meta` API |
+
+Specifically, enabling P2996 unlocks:
+
+- **Non-aggregate types** — classes with user-defined constructors, virtual functions, and inheritance serialize automatically without `glz::meta`
+- **Automatic enum serialization** — enums serialize to strings without any `glz::meta` specialization, using the `reflect_enums` option
+- **Unlimited struct members** — the 128-member cap from the traditional backend is removed
+- **Private member access** — all members are reflected regardless of access specifiers
+- **Standardized API** — built on `std::meta`, no compiler-specific hacks
+
+## Supported compilers
+
+- **GCC 16+** — Reflection support merged into GCC trunk. Available via the [Ubuntu Toolchain PPA](https://launchpad.net/~ubuntu-toolchain-r/+archive/ubuntu/ppa) or by building from source. See [GCC 16 changes](https://gcc.gnu.org/gcc-16/changes.html).
+- **Bloomberg clang-p2996** — Experimental Clang fork. Repository: [bloomberg/clang-p2996](https://github.com/bloomberg/clang-p2996). Docker image: `vsavkov/clang-p2996:amd64`.
+
+## Setup
+
+### CMake (recommended)
+
+Set the `glaze_ENABLE_REFLECTION26` option before calling `FetchContent_MakeAvailable`:
+
+```cmake
+set(glaze_ENABLE_REFLECTION26 ON)
+FetchContent_MakeAvailable(glaze)
+```
+
+### Compiler define
+
+You can also pass the flag directly to the compiler:
+
+```bash
+clang++ -DGLZ_REFLECTION26=1 -std=c++26 -freflection ...
+```
+
+### Automatic detection
+
+If your compiler defines `__cpp_lib_reflection` or `__cpp_impl_reflection`, Glaze automatically enables P2996 support without any explicit configuration.
+
+### Compiler flags
+
+Each supported compiler requires specific flags:
+
+<Tabs>
+  <Tab title="GCC 16+">
+    ```bash
+    g++-16 -std=c++26 -freflection
+    ```
+
+    | Flag | Purpose |
+    |------|---------|
+    | `-std=c++26` | Enable C++26 mode |
+    | `-freflection` | Enable P2996 reflection |
+  </Tab>
+  <Tab title="Bloomberg clang-p2996">
+    ```bash
+    clang++ -std=c++26 -freflection -fexpansion-statements -stdlib=libc++
+    ```
+
+    | Flag | Purpose |
+    |------|---------|
+    | `-std=c++26` | Enable C++26 mode |
+    | `-freflection` | Enable P2996 reflection |
+    | `-fexpansion-statements` | Enable expansion statements (Bloomberg Clang only) |
+    | `-stdlib=libc++` | Required for the `<meta>` header (Bloomberg Clang only) |
+  </Tab>
+</Tabs>
+
+## Feature detection
+
+Check whether P2996 is active at compile time:
+
+```cpp
+#include "glaze/core/feature_test.hpp"
+
+#if GLZ_REFLECTION26
+// P2996 reflection is available
+#endif
+
+// Or use the constexpr variable
+if constexpr (glz::has_reflection26) {
+    // P2996 code path
+}
+```
+
+## Non-aggregate type support
+
+Traditional reflection requires types to be aggregates: no user-defined constructors, no private members, no virtual functions, no base classes. P2996 removes this restriction entirely.
+
+```cpp
+// Classes with custom constructors — just works
+class User {
+public:
+    std::string name;
+    int age;
+
+    User() = default;
+    User(std::string n, int a) : name(std::move(n)), age(a) {}
+};
+
+User u{"Alice", 30};
+auto json = glz::write_json(u).value_or("error");
+// {"name":"Alice","age":30}
+
+// Classes with virtual functions
+class VirtualClass {
+public:
+    std::string name;
+    virtual ~VirtualClass() = default;
+    virtual void do_something() {}
+};
+
+// Works — virtual function table pointer is not counted as a member
+constexpr auto count = glz::detail::count_members<VirtualClass>;
+// count == 1
+
+// Derived classes — base class members are included automatically
+class Base {
+public:
+    std::string name;
+    int id;
+    Base() : name("base"), id(0) {}
+};
+
+class Derived : public Base {
+public:
+    std::string extra;
+    Derived() : Base(), extra("derived") {}
+};
+
+// No glz::meta needed
+std::string json;
+glz::write_json(Derived{}, json);
+// {"name":"base","id":0,"extra":"derived"}
+
+constexpr auto names = glz::member_names<Derived>;
+// names == {"name", "id", "extra"}
+```
+
+## Unlimited struct members
+
+The traditional backend uses a compile-time binary search with structured bindings, capping structs at 128 members. P2996 has no such limit:
+
+```cpp
+// Works with P2996, would fail with traditional reflection
+struct LargeStruct {
+    int field1, field2; // ... up to field200
+};
+
+constexpr auto count = glz::detail::count_members<LargeStruct>;
+// count == 200 (with P2996)
+```
+
+## Private member access
+
+Glaze uses `access_context::unchecked()` to reflect all members regardless of access specifiers. Private members are accessible automatically — no `friend` declaration is required for P2996 automatic reflection.
+
+<Note>
+If you use explicit `glz::meta` specializations with pointer-to-member syntax (e.g., `&T::private_member`), friend declarations are still required because C++ pointer-to-member respects access control. The `access_context::unchecked()` bypass applies only to P2996 automatic reflection.
+</Note>
+
+```cpp
+class PrivateMembers {
+    std::string secret;
+    int hidden;
+public:
+    PrivateMembers(std::string s, int h) : secret(std::move(s)), hidden(h) {}
+    // No friend declaration needed for P2996 automatic reflection
+};
+
+// Reflected automatically via access_context::unchecked()
+std::string json;
+glz::write_json(PrivateMembers{"top_secret", 42}, json);
+// {"secret":"top_secret","hidden":42}
+```
+
+## Automatic enum serialization
+
+With P2996 enabled, enums serialize as strings without any `glz::meta` specialization. Use the `reflect_enums` option, which is an inheritable option added via a custom opts struct:
+
+```cpp
+struct reflect_enums_opts : glz::opts {
+    bool reflect_enums = true;
+};
+
+enum class Color { Red, Green, Blue };
+
+Color c = Color::Green;
+
+// Write enum as string
+auto json = glz::write<reflect_enums_opts{}>(c).value_or("error");
+// json == "\"Green\""
+
+// Read string back to enum
+Color c2;
+glz::read<reflect_enums_opts{}>(c2, json);
+// c2 == Color::Green
+```
+
+Enums nested in structs work the same way:
+
+```cpp
+struct Pixel {
+    int x;
+    int y;
+    Color color;
+};
+
+Pixel p{10, 20, Color::Blue};
+auto json = glz::write<reflect_enums_opts{}>(p).value_or("error");
+// {"x":10,"y":20,"color":"Blue"}
+```
+
+P2996 also provides standalone `enum_to_string` and `string_to_enum` utilities:
+
+```cpp
+constexpr auto name = glz::enum_to_string(Color::Red);
+// name == "Red"
+
+constexpr auto value = glz::string_to_enum<Color>("Blue");
+// value == Color::Blue
+
+constexpr auto invalid = glz::string_to_enum<Color>("Invalid");
+// invalid == std::nullopt
+```
+
+<Note>
+Without the `reflect_enums` option, enums without `glz::meta` specializations are still serialized as their underlying integer values, even when P2996 is enabled.
+</Note>
+
+## Type names
+
+P2996 provides consistent type names via `std::meta::display_string_of`:
+
+```cpp
+// Traditional: might return "Person" or "struct Person" depending on compiler
+// P2996: always returns "Person"
+constexpr auto name = glz::type_name<Person>;
+```
+
+<Warning>
+P2996 `type_name` returns **unqualified** names without namespace prefixes. Traditional reflection includes them:
+
+- Traditional: `"mylib::MyEnum"`
+- P2996: `"MyEnum"`
+
+Code that depends on the exact format of type names (e.g., for key generation in `rename_key`) may produce different output when switching backends.
+</Warning>
+
+## Compatibility notes
+
+- P2996 support is opt-in and does not affect builds using standard compilers.
+- All existing `glz::meta` specializations continue to work.
+- The `glz::reflectable<T>` and `glz::has_reflect<T>` concepts work identically.
+- Custom serializers (`glz::to<JSON>`, `glz::from<JSON>`) are unaffected.
+
+## Related pages
+
+- [Reflection](/reflection) — General compile-time reflection documentation
+- [Metadata and glz::meta](/metadata) — Customizing reflected member names and access

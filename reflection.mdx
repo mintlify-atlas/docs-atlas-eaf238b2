@@ -1,0 +1,284 @@
+---
+title: "Reflection"
+description: "Pure compile-time reflection for aggregate structs — no metadata or macros required."
+keywords: ["reflection", "aggregate", "reflectable", "has_reflect", "for_each_field", "compile-time"]
+---
+
+Glaze provides compile-time reflection for C++ structs. Aggregate structs work automatically — no `glz::meta`, no macros, no code generation. The reflection system is computed entirely at compile time and is transparent to the user.
+
+```cpp
+#include "glaze/glaze.hpp"
+
+struct Point {
+    double x{};
+    double y{};
+    double z{};
+};
+
+static_assert(glz::reflect<Point>::size == 3);
+static_assert(glz::reflect<Point>::keys[0] == "x");
+static_assert(glz::reflect<Point>::keys[1] == "y");
+static_assert(glz::reflect<Point>::keys[2] == "z");
+```
+
+Because JSON keys are derived directly from member names, you get correct serialization immediately:
+
+```cpp
+Point p{1.0, 2.0, 3.0};
+auto json = glz::write_json(p).value_or("error");
+// {"x":1,"y":2,"z":3}
+```
+
+<Note>
+Pure reflection requires the type to be **aggregate initializable**: no user-declared constructors, no private or protected non-static data members, and no virtual base classes. If your type has constructors or private members, use [`glz::meta`](/metadata) or enable [P2996 reflection](/reference/p2996-reflection).
+</Note>
+
+## How pure reflection works
+
+Glaze uses compiler-specific structured binding tricks (`__PRETTY_FUNCTION__` parsing) to enumerate member names and types at compile time. When a `glz::meta` specialization exists for a type, it overrides pure reflection entirely.
+
+If you want to keep pure reflection for most members but tweak a few key names, use [`glz::meta<T>::modify`](/metadata#extending-pure-reflection-with-modify) instead.
+
+## The `glz::reflect<T>` API
+
+`glz::reflect<T>` is the central compile-time reflection interface. Its stable, formalized fields are:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `size` | `std::size_t` | Number of reflected fields |
+| `keys` | `std::array<std::string_view, N>` | Reflected key names in declaration order |
+
+```cpp
+struct Config {
+    int i = 287;
+    double d = 3.14;
+    std::string hello = "Hello World";
+    std::array<uint64_t, 3> arr = {1, 2, 3};
+};
+
+static_assert(glz::reflect<Config>::size == 4);
+static_assert(glz::reflect<Config>::keys[0] == "i");
+static_assert(glz::reflect<Config>::keys[2] == "hello");
+```
+
+<Note>
+The default reflection backend supports structs with up to **128 members**. If your struct exceeds this limit, you will get a compile error. Enable [P2996 reflection](/reference/p2996-reflection) for unlimited members.
+</Note>
+
+<Tip>
+With a C++26 compiler (GCC 16+ or Bloomberg clang-p2996), you can enable **P2996 reflection** to remove the 128-member limit, support non-aggregate types, and get automatic inheritance support. Set `glaze_ENABLE_REFLECTION26 ON` in CMake or compile with `-DGLZ_REFLECTION26=1`. See [P2996 Reflection](/reference/p2996-reflection) for details.
+</Tip>
+
+## Reflection concepts
+
+### `glz::reflectable<T>`
+
+Identifies aggregate types that can be automatically reflected without a `glz::meta` specialization.
+
+```cpp
+struct SimpleStruct {
+    int x;
+    double y;
+};
+
+static_assert(glz::reflectable<SimpleStruct>);  // true — aggregate type
+```
+
+Once a type has a `glz::meta` specialization, `reflectable<T>` returns `false` — because pure reflection no longer applies.
+
+### `glz::has_reflect<T>`
+
+Detects whether `glz::reflect<T>` can be safely instantiated for a type. This is broader than `reflectable<T>`: it captures aggregate types, types with `glz::meta` specializations, readable map types like `std::map`, and any future types that gain `reflect<T>` specializations.
+
+```cpp
+// Aggregate struct — both reflectable and has_reflect
+struct Aggregate {
+    int value;
+};
+
+// Struct with glz::meta — NOT reflectable, but has_reflect
+struct WithMeta {
+    int x;
+    double y;
+};
+
+template <>
+struct glz::meta<WithMeta> {
+    using T = WithMeta;
+    static constexpr auto value = glz::object(&T::x, &T::y);
+};
+
+static_assert(glz::reflectable<Aggregate>);   // true
+static_assert(glz::has_reflect<Aggregate>);   // true
+
+static_assert(!glz::reflectable<WithMeta>);   // false — has meta specialization
+static_assert(glz::has_reflect<WithMeta>);    // true — can use reflect<T>
+
+// Both work with the reflection API
+constexpr auto a_size = glz::reflect<Aggregate>::size;  // 1
+constexpr auto m_size = glz::reflect<WithMeta>::size;   // 2
+```
+
+### When to use each concept
+
+- Use `glz::reflectable<T>` when you specifically need aggregate types without any `glz::meta`.
+- Use `glz::has_reflect<T>` in generic code that works with any type that supports the reflection API.
+
+```cpp
+template <glz::has_reflect T>
+void print_field_count(const T& obj) {
+    std::cout << "Type has " << glz::reflect<T>::size << " fields\n";
+}
+
+print_field_count(Aggregate{});  // works
+print_field_count(WithMeta{});   // also works
+```
+
+## `glz::for_each_field`
+
+`glz::for_each_field` visits every reflected field of an object and calls a callable with a reference to each field value. The callable receives the field by reference, so modifications are written back to the object.
+
+```cpp
+struct test_type {
+    int32_t int1{};
+    int64_t int2{};
+};
+
+test_type var{42, 43};
+
+glz::for_each_field(var, [](auto& field) {
+    field += 1;
+});
+
+// var.int1 == 43
+// var.int2 == 44
+```
+
+This is useful for operations like zeroing all fields, copying between structs of different types, or building generic inspectors.
+
+## `glz::convert_struct`
+
+`glz::convert_struct` copies data between two different struct types that share the same member names. If any field names do not match, you get a compile-time error.
+
+```cpp
+struct a_type {
+    float fluff = 1.1f;
+    int goo = 1;
+    std::string stub = "a";
+};
+
+struct b_type {
+    float fluff = 2.2f;
+    int goo = 2;
+    std::string stub = "b";
+};
+
+a_type in{};
+b_type out{};
+
+glz::convert_struct(in, out);
+// out.fluff == 1.1f, out.goo == 1, out.stub == "a"
+```
+
+Optional fields are also supported — you can convert between a plain struct and a struct with `std::optional` members:
+
+```cpp
+struct c_type {
+    std::optional<float> fluff;
+    std::optional<int> goo;
+    std::optional<std::string> stub;
+};
+
+a_type in{};
+c_type out{};
+glz::convert_struct(in, out);
+// out.fluff.value() == 1.1f
+```
+
+## Positional array mapping with `glz::as_array`
+
+Some JSON APIs use arrays for structs. Use `glz::as_array<&T::member>` inside a `glz::meta` to map an array representation to a reflected struct:
+
+```cpp
+struct Person_details {
+    std::string_view name;
+    std::string_view surname;
+    std::string_view city;
+    std::string_view street;
+};
+
+struct Person {
+    int id{};
+    Person_details person{};
+};
+
+template <>
+struct glz::meta<Person> {
+    using T = Person;
+    static constexpr auto value = glz::object(
+        "id", &T::id,
+        "person", glz::as_array<&T::person>
+    );
+};
+
+std::string_view payload = R"({"id":1,"person":["Joe","Doe","London","Chamber St"]})";
+
+Person p{};
+glz::read_json(p, payload);
+auto out = glz::write_json(p).value();
+// {"id":1,"person":["Joe","Doe","London","Chamber St"]}
+```
+
+`glz::as_array` uses the wrapped type's own reflection to map each array element by index.
+
+## Mixing constructors with pure reflection
+
+If a struct has a user-defined constructor but is nested inside another struct that uses pure reflection, add a `glz::make_reflectable` constructor to keep member counting correct:
+
+```cpp
+struct V2 {
+    float x{};
+    float y{};
+
+    V2(glz::make_reflectable) {}  // enables pure reflection counting in parent
+    V2() = default;
+    V2(const float* arr) : x(arr[0]), y(arr[1]) {}
+};
+
+template <>
+struct glz::meta<V2> {
+    static constexpr auto value = glz::object(&V2::x, &V2::y);
+};
+
+struct V2Wrapper {
+    V2 x{};  // correctly counted with glz::make_reflectable constructor
+};
+```
+
+## Disabling pure reflection for a type
+
+If you write a custom serializer (`to<JSON>` / `from<JSON>`) and want to prevent the reflection engine from treating your type as reflectable, add:
+
+```cpp
+struct MyType {
+    // ...
+    static constexpr auto glaze_reflect = false;
+};
+```
+
+## Related pages
+
+<CardGroup cols={2}>
+  <Card title="Metadata and glz::meta" icon="tag" href="/metadata">
+    Customize key names, add aliases, expose private fields, and map between different C++ and JSON layouts.
+  </Card>
+  <Card title="P2996 Reflection" icon="cpu" href="/reference/p2996-reflection">
+    Enable C++26 P2996 reflection for unlimited members, non-aggregate types, and automatic enum strings.
+  </Card>
+  <Card title="Compile-Time Options" icon="sliders" href="/options">
+    Control serialization behavior with glz::opts.
+  </Card>
+  <Card title="Type Support" icon="layers" href="/type-support">
+    Full list of supported STL types and containers.
+  </Card>
+</CardGroup>

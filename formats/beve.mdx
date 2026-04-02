@@ -1,0 +1,152 @@
+---
+title: "BEVE Binary"
+description: "BEVE tagged binary format"
+---
+
+```cpp
+#include "glaze/beve.hpp"
+```
+
+BEVE (Binary Efficient Versatile Encoding) is a tagged, self-describing binary format designed for high-performance serialization. Because it is self-describing, BEVE supports schema evolution — fields can be added or removed without breaking existing readers.
+
+The full specification lives at [beve-org/beve](https://github.com/beve-org/beve).
+
+## Basic read/write
+
+```cpp
+struct my_struct {
+    int i = 287;
+    double d = 3.14;
+    std::string hello = "Hello World";
+    std::array<uint64_t, 3> arr = {1, 2, 3};
+};
+
+my_struct s{};
+
+// Write BEVE
+std::vector<std::byte> buffer{};
+auto ec = glz::write_beve(s, buffer);
+if (!ec) {
+    // ec.count contains bytes written
+}
+
+// Read BEVE
+my_struct out{};
+ec = glz::read_beve(out, buffer);
+if (!ec) {
+    // out is populated
+}
+```
+
+<Note>
+Reading BEVE is safe for invalid input and does not require null-terminated buffers.
+</Note>
+
+## Performance
+
+BEVE is significantly faster than JSON and produces smaller payloads:
+
+| Metric | Roundtrip (s) | Write (MB/s) | Read (MB/s) |
+|--------|--------------|-------------|------------|
+| Raw performance | **0.42** | **3235** | **2468** |
+| Equivalent JSON data* | **0.42** | **3547** | **2706** |
+
+- JSON size: 670 bytes
+- BEVE size: 611 bytes
+
+*BEVE packs more efficiently than JSON, so transporting the same data in BEVE bytes is even faster than the raw numbers suggest.
+
+## Calculate BEVE size
+
+`glz::beve_size` calculates the exact byte count needed without performing serialization — useful for pre-allocating buffers (e.g., shared memory):
+
+```cpp
+my_struct s{};
+size_t size = glz::beve_size(s);
+
+// Pre-allocate and serialize to exact size
+std::string buffer(size, '\0');
+std::span<char> span{buffer.data(), size};
+glz::write_beve(s, span);
+```
+
+For structs serialized without keys (arrays mode), use `glz::beve_size_untagged`.
+
+## Lazy BEVE parsing
+
+`glz::lazy_beve` provides on-demand parsing — zero upfront processing, only parses fields you access:
+
+```cpp
+std::vector<std::byte> buffer;
+glz::write_beve(large_struct, buffer);
+
+auto result = glz::lazy_beve(buffer);
+if (result) {
+    // Only parses what you access
+    auto name  = (*result)["user"]["name"].get<std::string_view>();
+    auto age   = (*result)["user"]["age"].get<int64_t>();
+
+    // Check container size without parsing elements
+    size_t count = (*result)["items"].size();
+}
+```
+
+## BEVE to JSON conversion
+
+Convert a BEVE buffer directly to JSON without deserializing into a C++ struct:
+
+```cpp
+#include "glaze/binary/beve_to_json.hpp"
+
+std::string beve_buffer = /* ... */;
+std::string json_output{};
+auto ec = glz::beve_to_json(beve_buffer, json_output);
+```
+
+## Delimited BEVE (multiple objects)
+
+Similar to NDJSON, BEVE supports storing multiple objects in one buffer using a delimiter byte (`0x06`):
+
+```cpp
+struct Message {
+    int id{};
+    std::string content{};
+};
+
+std::string buffer{};
+
+// Append objects one at a time
+glz::write_beve_append(Message{1, "first"}, buffer);
+glz::write_beve_append_with_delimiter(Message{2, "second"}, buffer);
+glz::write_beve_append_with_delimiter(Message{3, "third"}, buffer);
+
+// Read all back at once
+std::vector<Message> messages{};
+auto ec = glz::read_beve_delimited(messages, buffer);
+// messages.size() == 3
+```
+
+## Untagged binary
+
+By default, structs are written as tagged objects (keys included). To write without keys — producing smaller, faster output when the schema is fixed on both ends — use `glz::write_beve_untagged` / `glz::read_beve_untagged`, or set the option `.structs_as_arrays = true`.
+
+## Partial writes
+
+Serialize only a subset of fields using JSON pointer paths:
+
+```cpp
+static constexpr auto partial = glz::json_ptrs("/i", "/d", "/sub/x");
+std::vector<std::byte> out;
+glz::write_beve<partial>(s, out);
+```
+
+## When to use BEVE vs JSON
+
+| Scenario | Recommendation |
+|----------|---------------|
+| APIs consumed by browsers or other languages | JSON |
+| Internal services / inter-process communication | BEVE |
+| Config files edited by humans | JSON or TOML |
+| High-throughput data pipelines | BEVE |
+| Debuggability / logging | JSON |
+| Minimal payload size | BEVE |

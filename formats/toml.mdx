@@ -1,0 +1,215 @@
+---
+title: "TOML"
+description: "TOML 1.1 serialization"
+---
+
+```cpp
+#include "glaze/toml.hpp"
+```
+
+Glaze ships with a fast [TOML 1.1](https://toml.io/en/v1.1.0) reader and writer. The same compile-time reflection metadata used for JSON works for TOML — no additional boilerplate required.
+
+<Note>
+Glaze's TOML support is TOML 1.1 compliant, including binary/octal/hex number literals, quoted and multiline strings, arrays, inline tables, and comments (`#`).
+</Note>
+
+## Basic read/write
+
+```cpp
+struct retry_policy {
+    int attempts = 5;
+    int backoff_ms = 250;
+};
+
+template <>
+struct glz::meta<retry_policy> {
+    using T = retry_policy;
+    static constexpr auto value = object(&T::attempts, &T::backoff_ms);
+};
+
+struct app_config {
+    std::string host = "127.0.0.1";
+    int port = 8080;
+    retry_policy retry{};
+    std::vector<std::string> features{"metrics"};
+};
+
+template <>
+struct glz::meta<app_config> {
+    using T = app_config;
+    static constexpr auto value = object(&T::host, &T::port, &T::retry, &T::features);
+};
+
+app_config cfg{};
+std::string toml{};
+auto write_error = glz::write_toml(cfg, toml);
+if (write_error) {
+    const auto message = glz::format_error(write_error, toml);
+}
+
+app_config loaded{};
+auto read_error = glz::read_toml(loaded, toml);
+if (read_error) {
+    const auto message = glz::format_error(read_error, toml);
+}
+```
+
+Both inline tables and dotted keys are accepted when reading:
+
+<Tabs>
+  <Tab title="Inline table">
+    ```toml
+    host = "0.0.0.0"
+    port = 9000
+    features = ["metrics", "debug"]
+
+    retry = { attempts = 6, backoff_ms = 500 }
+    ```
+  </Tab>
+  <Tab title="Dotted keys">
+    ```toml
+    host = "0.0.0.0"
+    port = 9000
+    features = ["metrics", "debug"]
+
+    retry.attempts = 6
+    retry.backoff_ms = 500
+    ```
+  </Tab>
+</Tabs>
+
+## File I/O
+
+```cpp
+std::string buffer{};
+glz::write_file_toml(cfg, "config.toml", buffer);
+
+app_config loaded{};
+glz::read_file_toml(loaded, "config.toml", buffer);
+```
+
+## Array of tables
+
+Glaze supports TOML's `[[array_name]]` syntax for `std::vector` of objects:
+
+```cpp
+struct product {
+    std::string name;
+    int sku;
+};
+
+struct catalog {
+    std::string store_name;
+    std::vector<product> products;
+};
+
+catalog c{"Hardware Store", {{"Hammer", 738594937}, {"Nail", 284758393}}};
+
+std::string toml{};
+glz::write_toml(c, toml);
+```
+
+Output:
+
+```toml
+store_name = "Hardware Store"
+[[products]]
+name = "Hammer"
+sku = 738594937
+
+[[products]]
+name = "Nail"
+sku = 284758393
+```
+
+To use compact inline array syntax instead, pass `glz::toml_opts{true}`:
+
+```cpp
+glz::write<glz::toml_opts{true}>(c, toml);
+// products = [{name = "Hammer", sku = 738594937}, {name = "Nail", sku = 284758393}]
+```
+
+## Datetime support
+
+TOML 1.1 datetime types map directly to C++ `<chrono>` types:
+
+| TOML type | C++ type | Example output |
+|-----------|----------|---------------|
+| Offset Date-Time | `std::chrono::system_clock::time_point` | `2024-06-15T10:30:45Z` |
+| Local Date | `std::chrono::year_month_day` | `2024-06-15` |
+| Local Time | `std::chrono::hh_mm_ss<Duration>` | `10:30:45` |
+| Duration | `std::chrono::duration<Rep, Period>` | `3600` (numeric count) |
+
+```cpp
+struct Event {
+    std::string name;
+    std::chrono::system_clock::time_point timestamp;
+    std::chrono::year_month_day date;
+};
+
+Event event{
+    "Meeting",
+    std::chrono::system_clock::now(),
+    std::chrono::year_month_day{
+        std::chrono::year{2024}, std::chrono::month{6}, std::chrono::day{15}}
+};
+
+auto toml = glz::write_toml(event).value();
+```
+
+Output:
+
+```toml
+name = "Meeting"
+timestamp = 2024-06-15T14:30:00Z
+date = 2024-06-15
+```
+
+## Generic types
+
+Use `glz::generic` to parse TOML documents without a predefined struct:
+
+```cpp
+glz::generic data;
+std::string input = R"(
+name = "config"
+port = 8080
+rate = 0.5
+enabled = true
+tags = ["web", "api"]
+)";
+
+auto ec = glz::read_toml(data, input);
+
+auto& obj     = std::get<glz::obj>(data);
+auto& name    = std::get<std::string>(obj["name"]);  // "config"
+auto& port    = std::get<double>(obj["port"]);       // 8080.0
+auto& enabled = std::get<bool>(obj["enabled"]);      // true
+```
+
+Map types are also supported directly:
+
+```cpp
+std::map<std::string, int64_t> config;
+std::string toml = R"(
+port = 8080
+timeout = 30
+retries = 3
+)";
+auto ec = glz::read_toml(config, toml);
+// config["port"] == 8080
+```
+
+## Generic API
+
+Use `glz::opts` with `.format = glz::TOML` for access to all options:
+
+```cpp
+app_config cfg{};
+auto ec = glz::read<glz::opts{.format = glz::TOML, .error_on_unknown_keys = false}>(
+    cfg, config_text);
+
+std::string toml{};
+auto write_ec = glz::write<glz::opts{.format = glz::TOML, .skip_null_members = false}>(
+    cfg, toml);
+```

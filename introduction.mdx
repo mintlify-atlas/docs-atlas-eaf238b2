@@ -1,0 +1,156 @@
+---
+title: "Introduction"
+description: "Glaze is a header-only C++23 library for extremely fast JSON, binary, and multi-format serialization with compile-time reflection."
+---
+
+Glaze reads and writes directly from object memory using pure compile-time reflection — no macros, no code generation, and no metadata required for most types. Your structs serialize automatically.
+
+<Note>
+  Glaze requires **C++23**. Tested compilers: Clang 18+, GCC 13+, MSVC 2022, and Apple Clang (latest Xcode). MSVC users must add the `/Zc:preprocessor` flag for standard-conformant preprocessing.
+</Note>
+
+## What is Glaze?
+
+Glaze is a header-only C++ library that provides:
+
+- **Direct-to-memory serialization** — reads and writes directly to your C++ objects with no intermediate DOM or value tree
+- **Compile-time reflection** — aggregate structs are reflected automatically without any user-written metadata
+- **Multi-format support** — one reflection system, many wire formats
+- **Extreme performance** — 1396 MB/s write, 1200 MB/s read for JSON on a single core
+
+Include a single header and call `glz::write_json` or `glz::read_json`. That's it.
+
+```cpp
+#include "glaze/json.hpp"
+
+struct my_struct {
+    int i = 287;
+    double d = 3.14;
+    std::string hello = "Hello World";
+    std::array<uint64_t, 3> arr = {1, 2, 3};
+    std::map<std::string, int> map{{"one", 1}, {"two", 2}};
+};
+
+my_struct s{};
+std::string buffer = glz::write_json(s).value_or("error");
+// {"i":287,"d":3.14,"hello":"Hello World","arr":[1,2,3],"map":{"one":1,"two":2}}
+```
+
+## Supported formats
+
+Each format ships as its own header so you only pay for what you include.
+
+<CardGroup cols={2}>
+  <Card title="JSON" icon="brackets-curly" href="/formats/json">
+    RFC 8259 compliant with UTF-8 validation. The default and most feature-rich format. Include `glaze/json.hpp`.
+  </Card>
+  <Card title="BEVE" icon="binary" href="/formats/beve">
+    Binary Efficient Versatile Encoding — a tagged binary format that achieves 3235 MB/s write and 2468 MB/s read. Include `glaze/beve.hpp`.
+  </Card>
+  <Card title="CBOR" icon="cube" href="/formats/cbor">
+    Concise Binary Object Representation — a standardized binary format for interoperability. Include `glaze/cbor.hpp`.
+  </Card>
+  <Card title="CSV" icon="table" href="/formats/csv">
+    Comma Separated Value format for tabular data and bulk export. Include `glaze/csv.hpp`.
+  </Card>
+  <Card title="MessagePack" icon="box-archive" href="/formats/messagepack">
+    Compact binary serialization with partial read/write and binary ext support. Include `glaze/msgpack.hpp`.
+  </Card>
+  <Card title="TOML 1.1" icon="file-lines" href="/formats/toml">
+    Tom's Obvious, Minimal Language for configuration files. Include `glaze/toml.hpp`.
+  </Card>
+  <Card title="YAML" icon="code" href="/formats/yaml">
+    Human-readable structured data with full YAML support. Include `glaze/yaml.hpp`.
+  </Card>
+  <Card title="EETF" icon="atom" href="/formats/json">
+    Erlang External Term Format for BEAM interoperability. Include `glaze/eetf.hpp`.
+  </Card>
+</CardGroup>
+
+## Performance
+
+The benchmark below compares roundtrip (write + read) performance on a representative JSON payload.
+
+| Library | Roundtrip (s) | Write (MB/s) | Read (MB/s) |
+|---------|--------------|--------------|-------------|
+| **Glaze** | **1.01** | **1396** | **1200** |
+| simdjson (on demand) | N/A | N/A | 1163 |
+| yyjson | 1.22 | 1023 | 1106 |
+| reflect-cpp | 3.15 | 488 | 365 |
+| daw_json_link | 3.29 | 334 | 479 |
+| RapidJSON | 3.76 | 289 | 416 |
+| json_struct | 5.87 | 178 | 316 |
+| Boost.JSON | 5.38 | 198 | 308 |
+| nlohmann | 15.44 | 86 | 81 |
+
+<Note>
+  simdjson and yyjson experience significant performance degradation when keys arrive out of order or any keys are missing — the slowdown grows with document size because they must re-iterate. Glaze's compile-time maps use perfect hashing and handle any key order at constant time. See the [performance test source](https://github.com/stephenberry/json_performance) for methodology.
+</Note>
+
+### Binary performance (BEVE)
+
+| Metric | Roundtrip (s) | Write (MB/s) | Read (MB/s) |
+|--------|--------------|--------------|-------------|
+| Raw performance | **0.42** | **3235** | **2468** |
+| Equivalent JSON data | **0.42** | **3547** | **2706** |
+
+BEVE also produces smaller payloads: the same data that takes 670 bytes in JSON fits in 611 bytes in BEVE.
+
+## Key features
+
+<CardGroup cols={2}>
+  <Card title="Compile-time reflection" icon="wand-magic-sparkles" href="/reflection">
+    Aggregate structs are reflected automatically. Use optional `glz::meta` specializations only when you need custom names or behavior.
+  </Card>
+  <Card title="C++26 P2996 reflection" icon="flask" href="/reference/p2996-reflection">
+    Opt-in support for the C++26 standardized reflection proposal — unlocks non-aggregate types, automatic enum strings, unlimited struct members, and private field access.
+  </Card>
+  <Card title="No exceptions / no RTTI" icon="shield-halved" href="/error-handling">
+    Compiles cleanly with `-fno-exceptions` and `-fno-rtti`. All errors are returned as `glz::expected` or `glz::error_ctx` values.
+  </Card>
+  <Card title="Compile-time maps" icon="bolt" href="/advanced/performance">
+    Compile-time lookup maps with perfect hashing give constant-time key lookup regardless of object size or key arrival order.
+  </Card>
+  <Card title="JSON Schema generation" icon="sitemap" href="/advanced/json-schema">
+    Automatically generate JSON Schema documents from your C++ types at compile time — no separate schema files to maintain.
+  </Card>
+  <Card title="JSON pointer & JMESPath" icon="location-crosshairs" href="/advanced/json-pointer">
+    Access and mutate nested values with JSON pointer syntax (`/a/b/c`) or query documents with JMESPath expressions.
+  </Card>
+  <Card title="Streaming I/O" icon="wave-square" href="/advanced/performance">
+    Read and write arbitrarily large files with bounded memory using `glz::basic_istream_buffer` and `glz::basic_ostream_buffer`.
+  </Card>
+  <Card title="HTTP & WebSocket" icon="globe" href="/advanced/networking">
+    REST server/client and WebSocket support via ASIO integration. Networking APIs are under active development.
+  </Card>
+</CardGroup>
+
+## Compiler and system requirements
+
+| Compiler | Minimum version | Notes |
+|----------|----------------|-------|
+| Clang | 18+ | Tested in CI |
+| GCC | 13+ | Tested in CI |
+| MSVC | 2022 | Requires `/Zc:preprocessor` |
+| Apple Clang | Latest Xcode | Tested in CI |
+
+Glaze targets the **latest three versions** of GCC and Clang, the latest MSVC, and the latest Apple Clang. Old versions are dropped only on major releases.
+
+- Tested on 64-bit and 32-bit platforms
+- Supports little-endian and big-endian (big-endian tested via QEMU s390x emulation)
+- Windows, Linux, and macOS
+
+<Warning>
+  MSVC requires the `/Zc:preprocessor` flag for standard-conformant preprocessing. Without it, Glaze will not compile. See [Installation](/installation) for how to add this to your `CMakeLists.txt`.
+</Warning>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Installation" icon="download" href="/installation">
+    Add Glaze to your project via CMake FetchContent, Conan, build2, or manual copy.
+  </Card>
+  <Card title="Quick Start" icon="rocket" href="/quickstart">
+    Define a struct, write JSON, read JSON — working code in five minutes.
+  </Card>
+</CardGroup>

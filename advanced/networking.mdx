@@ -1,0 +1,307 @@
+---
+title: "Networking"
+description: "HTTP server, client, and WebSocket support"
+---
+
+<Warning>
+Glaze's networking API is under active development. It is usable and feedback is welcome, but the API is likely to change and improve in upcoming releases.
+</Warning>
+
+Glaze provides ASIO-based networking components:
+
+- **HTTP server** — async HTTP/1.1 server with routing, middleware, and optional TLS
+- **HTTP client** — synchronous and async HTTP client with connection pooling
+- **WebSocket client** — real-time bidirectional communication
+
+The core Glaze serialization library has **no external dependencies**. ASIO is only required when you include networking headers.
+
+---
+
+## ASIO setup
+
+<Steps>
+
+<Step title="Install ASIO">
+
+Glaze auto-detects standalone ASIO (`<asio.hpp>`) or Boost.Asio (`<boost/asio.hpp>`). Standalone ASIO is preferred.
+
+```bash
+# macOS
+brew install asio
+
+# Ubuntu/Debian
+sudo apt-get install libasio-dev
+
+# vcpkg
+vcpkg install asio
+```
+
+Or fetch it via CMake:
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(
+  asio
+  GIT_REPOSITORY https://github.com/chriskohlhoff/asio.git
+  GIT_TAG        asio-1-36-0
+  GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(asio)
+target_include_directories(myapp PRIVATE ${asio_SOURCE_DIR}/asio/include)
+```
+
+</Step>
+
+<Step title="Link in your CMakeLists.txt">
+
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(MyApp LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 23)
+
+# ... FetchContent for glaze and asio ...
+
+add_executable(myapp main.cpp)
+target_link_libraries(myapp PRIVATE glaze::glaze)
+target_include_directories(myapp PRIVATE ${asio_SOURCE_DIR}/asio/include)
+
+if(WIN32)
+   target_link_libraries(myapp PRIVATE ws2_32)
+endif()
+if(MSVC)
+   target_compile_options(myapp PRIVATE /Zc:preprocessor)
+endif()
+```
+
+</Step>
+
+<Step title="(Optional) Add OpenSSL for TLS">
+
+```bash
+# Ubuntu/Debian
+sudo apt-get install libssl-dev
+
+# macOS
+brew install openssl
+```
+
+```cmake
+find_package(OpenSSL REQUIRED)
+target_link_libraries(myapp PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+target_compile_definitions(myapp PRIVATE GLZ_ENABLE_SSL)
+```
+
+</Step>
+
+</Steps>
+
+| Feature | Header | ASIO required |
+|---------|--------|---------------|
+| JSON/BEVE serialization | `glaze/glaze.hpp` | No |
+| HTTP server | `glaze/net/http_server.hpp` | Yes |
+| HTTP client | `glaze/net/http_client.hpp` | Yes |
+| WebSocket client | `glaze/net/websocket_client.hpp` | Yes |
+
+---
+
+## HTTP server
+
+### Basic setup
+
+```cpp
+#include "glaze/net/http_server.hpp"
+
+glz::http_server server;
+
+server.get("/hello", [](const glz::request& /*req*/, glz::response& res) {
+   res.body("Hello, World!");
+});
+
+server.bind("127.0.0.1", 8080)
+      .with_signals();   // handle Ctrl+C
+
+server.start();
+server.wait_for_signal();
+```
+
+`start()` is non-blocking. Call `wait_for_signal()` to block until a shutdown signal is received.
+
+### Route parameters
+
+```cpp
+// Named path parameters
+server.get("/users/:id", [](const glz::request& req, glz::response& res) {
+   int user_id = std::stoi(req.params.at("id"));
+   res.json(get_user(user_id));
+});
+
+// Wildcard
+server.get("/files/*path", [](const glz::request& req, glz::response& res) {
+   serve_file(req.params.at("path"), res);
+});
+
+// Query parameters (auto-parsed)
+server.get("/search", [](const glz::request& req, glz::response& res) {
+   std::string q = req.query.count("q") ? req.query.at("q") : "";
+   res.json(search(q));
+});
+```
+
+### JSON responses
+
+```cpp
+struct User { int id; std::string name; };
+
+server.get("/users/:id", [](const glz::request& req, glz::response& res) {
+   User user = get_user(std::stoi(req.params.at("id")));
+   res.json(user);                                          // auto-serialized
+   // res.body<glz::opts{.prettify = true}>(user);         // pretty-printed
+});
+```
+
+### Middleware
+
+```cpp
+// Before-handler middleware
+server.use([](const glz::request& req, glz::response& /*res*/) {
+   std::cout << glz::to_string(req.method) << " " << req.target << "\n";
+});
+
+// Wrapping middleware (before + after)
+server.wrap([](const glz::request& req, glz::response& res, const auto& next) {
+   auto start = std::chrono::steady_clock::now();
+   next();   // MUST be called synchronously
+   auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+   std::cout << req.target << " " << ms << "ms\n";
+});
+
+// Built-in CORS
+server.enable_cors();
+```
+
+<Warning>
+The `next()` argument in wrapping middleware is non-copyable and non-movable by design. It must be called synchronously — storing it or moving it to another thread will not compile.
+</Warning>
+
+### Sub-routers
+
+```cpp
+glz::http_router api_v1;
+api_v1.get("/users", get_users_handler);
+api_v1.post("/users", create_user_handler);
+
+server.mount("/api/v1", api_v1);
+// Now handles: GET /api/v1/users, POST /api/v1/users
+```
+
+### HTTPS
+
+```cpp
+glz::https_server server;   // or glz::http_server<true>
+server.load_certificate("cert.pem", "key.pem");
+server.get("/secure", handler);
+server.bind(8443);
+server.start();
+```
+
+---
+
+## HTTP client
+
+```cpp
+#include "glaze/net/http_client.hpp"
+
+glz::http_client client;
+
+// Synchronous GET
+auto response = client.get("https://api.example.com/data");
+if (response) {
+   std::cout << response->status_code << "\n";
+   std::cout << response->response_body << "\n";
+} else {
+   std::cerr << response.error().message() << "\n";
+}
+
+// POST with JSON serialization
+struct Payload { int id; std::string name; };
+client.post_json("https://api.example.com/items", Payload{1, "foo"});
+
+// POST with custom headers
+client.post("https://api.example.com/data", "body text", {
+   {"Authorization", "Bearer token"},
+   {"Content-Type",  "text/plain"}
+});
+```
+
+### Async requests
+
+```cpp
+// Future-based (parallel requests)
+auto f1 = client.get_async("https://api.example.com/a");
+auto f2 = client.get_async("https://api.example.com/b");
+auto r1 = f1.get();
+auto r2 = f2.get();
+
+// Callback-based
+client.get_async("https://api.example.com/data", {},
+   [](std::expected<glz::response, std::error_code> result) {
+      if (result) { /* use result->response_body */ }
+   });
+```
+
+### Streaming
+
+```cpp
+auto conn = client.stream_request_v2({
+   .url     = "https://api.example.com/stream",
+   .on_data = [](std::string_view chunk) { process(chunk); },
+   .on_error = [](std::error_code ec) { std::cerr << ec.message(); }
+});
+
+// conn->disconnect() to close early
+```
+
+<Tip>
+The client automatically pools connections per host (default: up to 10 per host), so repeated requests to the same endpoint reuse existing TCP connections.
+</Tip>
+
+### HTTPS certificate configuration
+
+```cpp
+if (auto ec = client.configure_system_ca_certificates(); !ec) {
+   std::cerr << "CA setup failed: " << ec.error().message() << "\n";
+}
+auto response = client.get("https://example.com");
+```
+
+The fallback order for CA roots: explicit path → `SSL_CERT_FILE` env var → `SSL_CERT_DIR` env var → OpenSSL defaults.
+
+---
+
+## WebSocket
+
+WebSocket support is available via `glaze/net/websocket_client.hpp`. See the WebSocket client documentation for usage details.
+
+---
+
+## External `io_context`
+
+Share an event loop between multiple Glaze components or other ASIO-based code:
+
+```cpp
+auto io_ctx = std::make_shared<asio::io_context>();
+glz::http_server server(io_ctx->get_executor());
+
+server.get("/hello", [](const glz::request&, glz::response& res) {
+   res.body("Hello!");
+});
+server.bind(8080);
+server.start(0);   // 0 = don't create worker threads
+
+std::thread t([&] { io_ctx->run(); });
+// ... later ...
+server.stop();
+io_ctx->stop();
+t.join();
+```

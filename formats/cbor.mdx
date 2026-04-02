@@ -1,0 +1,141 @@
+---
+title: "CBOR"
+description: "CBOR binary serialization"
+---
+
+```cpp
+#include "glaze/cbor.hpp"
+```
+
+CBOR (Concise Binary Object Representation) is an IETF binary serialization format defined in [RFC 8949](https://www.rfc-editor.org/rfc/rfc8949.html). It is self-describing, designed for small message sizes, and interoperable with CBOR implementations in other languages.
+
+Glaze implements the full CBOR core specification along with:
+
+| Standard | Description |
+|----------|-------------|
+| [RFC 8949](https://www.rfc-editor.org/rfc/rfc8949.html) | CBOR core specification |
+| [RFC 8746](https://www.rfc-editor.org/rfc/rfc8746.html) | Typed arrays and multi-dimensional arrays |
+| [IANA CBOR Tags](https://www.iana.org/assignments/cbor-tags/cbor-tags.xhtml) | Registered semantic tags |
+
+## Basic read/write
+
+```cpp
+struct my_struct {
+    int i = 287;
+    double d = 3.14;
+    std::string hello = "Hello World";
+};
+
+my_struct s{};
+
+// Write CBOR
+std::string buffer{};
+auto ec = glz::write_cbor(s, buffer);
+if (!ec) {
+    // ec.count contains bytes written
+}
+
+// Read CBOR
+my_struct out{};
+ec = glz::read_cbor(out, buffer);
+if (!ec) {
+    // out is populated
+}
+```
+
+<Note>
+Reading CBOR is safe for invalid input and does not require null-terminated buffers.
+</Note>
+
+## Exceptions interface
+
+If you prefer exceptions over error codes, include the exceptions header:
+
+```cpp
+#include "glaze/cbor/cbor_exceptions.hpp"
+
+try {
+    my_struct s{};
+    auto buffer = glz::ex::write_cbor(s);
+    glz::ex::read_cbor(s, buffer);
+}
+catch (const std::runtime_error& e) {
+    // Handle error
+}
+```
+
+## Typed arrays (RFC 8746)
+
+Glaze automatically uses RFC 8746 typed arrays for contiguous numeric containers, enabling bulk `memcpy` operations for maximum throughput:
+
+```cpp
+std::vector<double> values = {1.0, 2.0, 3.0, 4.0, 5.0};
+std::string buffer{};
+glz::write_cbor(values, buffer);  // Uses typed array with bulk memcpy
+```
+
+Supported typed array tags:
+
+| Type | Little-Endian Tag | Big-Endian Tag |
+|------|------------------|---------------|
+| `uint8_t` | 64 | 64 |
+| `uint16_t` | 69 | 65 |
+| `uint32_t` | 70 | 66 |
+| `uint64_t` | 71 | 67 |
+| `int8_t` | 72 | 72 |
+| `int16_t` | 77 | 73 |
+| `int32_t` | 78 | 74 |
+| `int64_t` | 79 | 75 |
+| `float` | 85 | 81 |
+| `double` | 86 | 82 |
+
+Glaze selects the correct tag based on system endianness and performs automatic byte-swapping when reading data written on a system with different endianness.
+
+## Complex numbers
+
+Glaze uses IANA-registered CBOR tags for complex numbers:
+
+```cpp
+// Single complex number (tag 43000)
+std::complex<double> c{1.0, 2.0};
+std::string buffer{};
+glz::write_cbor(c, buffer);
+
+std::complex<double> result;
+glz::read_cbor(result, buffer);
+// result.real() == 1.0, result.imag() == 2.0
+```
+
+Complex arrays use tag 43001 with an interleaved typed array for efficient bulk serialization:
+
+```cpp
+std::vector<std::complex<double>> values = {{1.0, 0.5}, {2.0, 1.0}, {3.0, 1.5}};
+std::string buffer{};
+glz::write_cbor(values, buffer);  // Uses bulk memcpy
+
+std::vector<std::complex<double>> out;
+glz::read_cbor(out, buffer);
+```
+
+## Floating-point preferred serialization
+
+Glaze follows RFC 8949 preferred serialization by automatically choosing the smallest floating-point representation that exactly encodes the value:
+
+- Half-precision (16-bit) when possible
+- Single-precision (32-bit) when half is insufficient
+- Double-precision (64-bit) as fallback
+
+This reduces message size while preserving exact values.
+
+## Bitsets
+
+`std::bitset` serializes as a CBOR byte string:
+
+```cpp
+std::bitset<32> bits = 0b10101010'11110000'00001111'01010101;
+std::string buffer{};
+glz::write_cbor(bits, buffer);
+
+std::bitset<32> result;
+glz::read_cbor(result, buffer);
+```
